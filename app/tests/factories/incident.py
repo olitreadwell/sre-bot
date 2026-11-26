@@ -9,6 +9,7 @@ from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any
 
+from contracts.languages import LanguagePolicy
 from contracts.operations import OperationResult
 from contracts.operations.status import OperationStatus
 from contracts.records import ExpectedValue, RecordChange, RecordQuery, RecordStore, RecordTable
@@ -20,9 +21,11 @@ from features.incident.core.api import StatusUpdateStore, build_status_update_st
 from features.incident.core.domain import BindingKind, ConversationReference, Incident, IncidentBinding
 from features.incident.core.store import RecordIncidentStore, RecordTimelineStore, bindings_table, incidents_table, timeline_table
 from infrastructure.records.in_memory import InMemoryRecordStore
+from server.languages.policy import ConfiguredLanguagePolicy
 from tests.factories.services import FakeServiceScopeOpener
 
 SLACK_TENANT = "T0SLACK"
+DEFAULT_LANGUAGES = ("en-US", "fr-FR")
 GOOGLE_TENANT = "C0GOOGLE"
 DECLARED_AT = datetime(2026, 10, 1, 12, 0, tzinfo=UTC)
 
@@ -132,16 +135,22 @@ def incident_scopes(
     records: RecordStore | None = None,
     *,
     tenants: Mapping[WorkplaceSystem, str] | None = None,
+    languages: Sequence[str] | None = None,
 ) -> FakeServiceScopeOpener:
-    """A scope opener resolving the RecordStore and ConfiguredSystems an incident entry point needs.
+    """A scope opener resolving the RecordStore, ConfiguredSystems and LanguagePolicy an incident entry point needs.
 
     ``records`` defaults to an empty ``InMemoryRecordStore``; ``tenants``
-    defaults to Slack configured under ``SLACK_TENANT``.
+    defaults to Slack configured under ``SLACK_TENANT``; ``languages`` is the
+    instance's shared list, English then French by default (the base file's).
+    The policy is the host's own, a pure value with no I/O.
     """
     return FakeServiceScopeOpener(
         {
             RecordStore: records if records is not None else InMemoryRecordStore(),
             ConfiguredSystems: FakeConfiguredSystems({WorkplaceSystem.SLACK: SLACK_TENANT} if tenants is None else tenants),
+            LanguagePolicy: ConfiguredLanguagePolicy(
+                shared=tuple(languages) if languages is not None else DEFAULT_LANGUAGES, supported=DEFAULT_LANGUAGES
+            ),
         }
     )
 
@@ -156,12 +165,18 @@ def status_update_store_in(records: RecordStore) -> StatusUpdateStore:
 
 
 def seed_legacy_incident(
-    records: RecordStore, channel_id: str, *, incident_id: str = "inc-legacy", report_url: str | None = None
+    records: RecordStore,
+    channel_id: str,
+    *,
+    incident_id: str = "inc-legacy",
+    report_url: str | None = None,
+    **attributes: Any,
 ) -> None:
     """Store a legacy incident item on ``channel_id`` in the configured incidents table, as the legacy declare wrote it.
 
     The read path upgrades it through the legacy item bridge, so ``report_url`` becomes
-    the record's report reference only when the Google tenant is configured. Storing
+    the record's report reference only when the Google tenant is configured. ``attributes``
+    add or replace legacy attributes (``name``, ``severity``, ``meet_url``, ...). Storing
     again under the same ``incident_id`` replaces the item.
     """
     item: dict[str, Any] = {
@@ -175,6 +190,7 @@ def seed_legacy_incident(
     }
     if report_url is not None:
         item["report_url"] = report_url
+    item.update(attributes)
     assert records.put(incidents_table(get_incident_core_settings().incidents_table), item).is_success
 
 
