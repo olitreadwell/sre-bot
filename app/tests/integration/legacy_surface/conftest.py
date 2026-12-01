@@ -32,6 +32,7 @@ from collections.abc import Callable, Coroutine, Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from functools import lru_cache
+from itertools import count
 from types import ModuleType, SimpleNamespace
 from typing import Any, cast
 from urllib.parse import urlencode
@@ -70,6 +71,7 @@ from contracts.workplace import WorkplaceSystem
 from features.incident.common.settings import get_incident_core_settings
 from features.incident.core.adapters.slack import SlackIncidentTranscriptReader
 from features.incident.scribe import service as incident_scribe_service
+from features.notify_key_leak.settings import get_notify_api_key_leak_settings
 from infrastructure.configuration.features.sre_ops import get_sre_ops_settings
 from infrastructure.records.in_memory import InMemoryRecordStore
 from infrastructure.security import get_limiter
@@ -81,9 +83,7 @@ from integrations.sentinel import client as sentinel_client
 from integrations.slack.formatter import SlackBlockKitFormatter
 from integrations.slack.provider import SlackPlatformProvider
 from integrations.slack.settings import SlackSettings
-from models.incidents import Incident
 from modules.sre.platforms import slack as sre_slack
-from modules.webhooks.patterns.aws_sns_notification.settings import get_notify_api_key_leak_settings
 from packages.aws_platform.adapters import dynamodb as dynamodb_adapter
 from packages.rant.adapters.slack import SlackUserIdentityLookup
 from packages.rant.platforms import slack as rant_slack
@@ -104,8 +104,10 @@ SLACK_COMMAND_HOOKIMPLS: tuple[ModuleType, ...] = (
 )
 
 USER_ID = "U0INVOKER"
+USER_NAME = "invoker"
 CHANNEL_ID = "C0INCIDENT"
 TRIGGER_ID = "trigger-123"
+CLICK_TRIGGER_ID = "trigger-click"
 TEAM_ID = "T0TEAM"
 RESPONSE_URL = "https://hooks.slack.test/commands/response"
 REPORT_URL = "https://docs.google.com/document/d/doc-source/edit"
@@ -188,7 +190,7 @@ def capture_response_url_posts(monkeypatch: pytest.MonkeyPatch, responses: list[
     monkeypatch.setattr(WebhookClient, "send_dict", capture_send_dict)
 
 
-class _AwaitedSlackClient:
+class AwaitedSlackClient:
     """Async view of the harness's ``FakeSlackClient``: each Web API method is awaited and delegates to the fake, which records it."""
 
     def __init__(self, client: FakeSlackClient) -> None:
@@ -215,7 +217,7 @@ def legacy_scribe_transcript_reader_seam(monkeypatch: pytest.MonkeyPatch) -> Fak
     deleted there (or earlier if TASK-145.9 moves summarize off it).
     """
     client = FakeSlackClient()
-    reader = SlackIncidentTranscriptReader(cast(AsyncWebClient, _AwaitedSlackClient(client)))
+    reader = SlackIncidentTranscriptReader(cast(AsyncWebClient, AwaitedSlackClient(client)))
     monkeypatch.setattr(incident_scribe_service, "get_incident_transcript_reader", lambda: reader)
     return client
 
@@ -274,6 +276,7 @@ class LegacyHandlerHarness:
     command_prefix: str
     sentinel_events: list[dict[str, Any]] = field(default_factory=list)
     responses: list[dict[str, Any]] = field(default_factory=list)
+    event_ids: Iterator[int] = field(default_factory=lambda: count(1))
 
     def command(self, command: str, text: str = "", **fields: str) -> BoltResponse:
         """Send one slash command through ``App.dispatch`` as Slack would; ``fields`` add form fields such as ``channel_name``."""
@@ -294,13 +297,15 @@ class LegacyHandlerHarness:
 
     def interaction(self, payload: dict[str, Any]) -> BoltResponse:
         """Send a block_actions, interactive_message or view_submission payload as Slack would."""
-        body = urlencode({"payload": json.dumps({"team": {"id": TEAM_ID}, "user": {"id": USER_ID}, **payload})})
+        user = {"id": USER_ID, "username": USER_NAME}
+        body = urlencode({"payload": json.dumps({"team": {"id": TEAM_ID}, "user": user, **payload})})
         request = BoltRequest(body=body, headers={"content-type": ["application/x-www-form-urlencoded"]})
         return self.app.dispatch(request)
 
     def event(self, event: dict[str, Any]) -> BoltResponse:
-        """Send one Events API callback wrapping ``event`` as Slack would."""
-        body = json.dumps({"type": "event_callback", "team_id": TEAM_ID, "event_id": "Ev0TEST", "event": event})
+        """Send one Events API callback wrapping ``event`` as Slack would, under an event id of its own."""
+        event_id = f"Ev{next(self.event_ids)}"
+        body = json.dumps({"type": "event_callback", "team_id": TEAM_ID, "event_id": event_id, "event": event})
         request = BoltRequest(body=body, headers={"content-type": ["application/json"]})
         return self.app.dispatch(request)
 
@@ -475,22 +480,34 @@ class FakeIncidentTable:
 
     def seed(self, **overrides: Any) -> None:
         """Add one incident on the test channel; ``overrides`` replace any field of the stored record."""
-        record = Incident(
-            id="inc-1",
-            channel_id=CHANNEL_ID,
-            channel_name=INCIDENT_CHANNEL_NAME,
-            name="Checkout outage",
-            user_id=USER_ID,
-            teams=["Forms"],
-            report_url=REPORT_URL,
-            status="Open",
-            created_at="1760000000.0",
-            severity="sev-2",
-            meet_url="https://meet.google.com/abc-defg-hij",
-            **overrides,
-        )
+        # The item the legacy declare stored: every attribute it wrote, unset ones as None.
+        record: dict[str, Any] = {
+            "id": "inc-1",
+            "channel_id": CHANNEL_ID,
+            "channel_name": INCIDENT_CHANNEL_NAME,
+            "name": "Checkout outage",
+            "user_id": USER_ID,
+            "teams": ["Forms"],
+            "report_url": REPORT_URL,
+            "status": "Open",
+            "created_at": "1760000000.0",
+            "start_impact_time": "Unknown",
+            "end_impact_time": "Unknown",
+            "detection_time": "Unknown",
+            "environment": "prod",
+            "logs": [],
+            "meet_url": "https://meet.google.com/abc-defg-hij",
+            "incident_commander": None,
+            "operations_lead": None,
+            "severity": "sev-2",
+            "retrospective_url": None,
+            "security_incident": None,
+        }
+        unknown = set(overrides) - set(record)
+        assert not unknown, f"not a legacy incident attribute: {sorted(unknown)}"
+        record.update(overrides)
         serializer = TypeSerializer()
-        item = {name: serializer.serialize(value) for name, value in record.model_dump().items()}
+        item = {name: serializer.serialize(value) for name, value in record.items()}
         self._client.tables.setdefault("incidents", []).append(item)
 
     def go_down(self) -> None:
@@ -825,6 +842,21 @@ def legacy_sre_web_client_seam(legacy_handler_harness: LegacyHandlerHarness, mon
     monkeypatch.setattr(sre_slack, "_web_client", lambda: legacy_handler_harness.client)
 
 
+def register_sre_command(harness: LegacyHandlerHarness) -> SlackPlatformProvider:
+    """Register ``/sre`` with its legacy subcommands on the harness's Bolt app and return its provider."""
+    settings = SimpleNamespace(app_token=SecretStr("xapp-test"), bot_token=SecretStr("xoxb-test"))
+    provider = SlackPlatformProvider(
+        settings=cast(SlackSettings, settings),
+        formatter=SlackBlockKitFormatter(),
+        command_prefix=harness.command_prefix,
+    )
+    provider._app = harness.app
+    provider._client = harness.client
+    _register_legacy_slack_commands(provider, structlog.get_logger())
+    provider._auto_register_root_commands()
+    return provider
+
+
 @pytest.fixture
 def incident_surface(
     legacy_handler_harness: LegacyHandlerHarness, legacy_sre_web_client_seam: None, monkeypatch: pytest.MonkeyPatch
@@ -844,16 +876,7 @@ def incident_surface(
     monkeypatch.setattr(google_workspace_client, "_build_service", lambda api_name, *args, **kwargs: google.service(api_name))
     get_spreadsheet_provider.cache_clear()
 
-    settings = SimpleNamespace(app_token=SecretStr("xapp-test"), bot_token=SecretStr("xoxb-test"))
-    provider = SlackPlatformProvider(
-        settings=cast(SlackSettings, settings),
-        formatter=SlackBlockKitFormatter(),
-        command_prefix=legacy_handler_harness.command_prefix,
-    )
-    provider._app = legacy_handler_harness.app
-    provider._client = legacy_handler_harness.client
-    _register_legacy_slack_commands(provider, structlog.get_logger())
-    provider._auto_register_root_commands()
+    provider = register_sre_command(legacy_handler_harness)
 
     yield IncidentSurface(slack=legacy_handler_harness, table=FakeIncidentTable(dynamodb), google=google, provider=provider)
     get_spreadsheet_provider.cache_clear()
@@ -913,10 +936,23 @@ def view_text(view: dict[str, Any]) -> str:
 
 def click_payload(view: dict[str, Any], button: dict[str, Any]) -> dict[str, Any]:
     """The block_actions payload Slack sends when ``button`` of the open ``view`` is pressed."""
+    action = {"type": "button", "action_id": button["action_id"], "value": button.get("value")}
+    if "text" in button:
+        action["text"] = button["text"]
+    return _block_actions_payload(view, action)
+
+
+def select_payload(view: dict[str, Any], element: dict[str, Any], answer: str) -> dict[str, Any]:
+    """The block_actions payload Slack sends when ``answer`` is picked in a select of the open ``view``."""
+    action = {"type": element["type"], "action_id": element["action_id"], **_ANSWER_STATE[element["type"]](answer)}
+    return _block_actions_payload(view, action)
+
+
+def _block_actions_payload(view: dict[str, Any], action: dict[str, Any]) -> dict[str, Any]:
     return {
         "type": "block_actions",
-        "trigger_id": "trigger-click",
-        "actions": [{"type": "button", "action_id": button["action_id"], "value": button.get("value")}],
+        "trigger_id": CLICK_TRIGGER_ID,
+        "actions": [action],
         "view": {
             "id": VIEW_ID,
             "root_view_id": ROOT_VIEW_ID,
@@ -929,6 +965,7 @@ def click_payload(view: dict[str, Any], button: dict[str, Any]) -> dict[str, Any
 
 _ANSWER_STATE = {
     "users_select": lambda answer: {"selected_user": answer},
+    "channels_select": lambda answer: {"selected_channel": answer},
     "plain_text_input": lambda answer: {"value": answer},
     "static_select": lambda answer: {"selected_option": {"value": answer}},
     "datepicker": lambda answer: {"selected_date": answer},
@@ -939,21 +976,24 @@ _ANSWER_STATE = {
 
 
 def submission_payload(view: dict[str, Any], answers: Mapping[str, str | int | None]) -> dict[str, Any]:
-    """The view_submission payload Slack sends when ``view`` is submitted with ``answers`` by input block id.
+    """The view_submission payload Slack sends when ``view`` is submitted with ``answers`` by block id.
 
     The callback id, private metadata, block ids and action ids all come from
-    ``view``; an input left out of ``answers`` keeps its initial value.
+    ``view``; an input, or a select in an actions block, left out of ``answers``
+    keeps its initial value.
     """
     values: dict[str, Any] = {}
+    answerable = [(block, block["element"]) for block in view["blocks"] if block.get("type") == "input"]
     for block in view["blocks"]:
-        if block.get("type") != "input":
-            continue
-        element = block["element"]
+        if block.get("type") == "actions" and "block_id" in block:
+            answerable.extend((block, element) for element in block["elements"] if element["type"] in _ANSWER_STATE)
+    for block, element in answerable:
         initial = element.get("initial_user") or element.get("initial_value") or element.get("initial_date")
-        initial = initial or element.get("initial_time") or element.get("initial_date_time")
+        initial = initial or element.get("initial_time") or element.get("initial_date_time") or element.get("initial_channel")
         initial = initial or (element.get("initial_option") or {}).get("value")
         answer = answers.get(block["block_id"], initial)
-        values[block["block_id"]] = {element["action_id"]: {"type": element["type"], **_ANSWER_STATE[element["type"]](answer)}}
+        state = {"type": element["type"], **_ANSWER_STATE[element["type"]](answer)}
+        values.setdefault(block["block_id"], {})[element["action_id"]] = state
     return {
         "type": "view_submission",
         "trigger_id": "trigger-submit",
@@ -987,15 +1027,17 @@ _SNS_CONFIRMATION_TYPES = ("SubscriptionConfirmation", "UnsubscribeConfirmation"
 class FakeWebhooksDynamoDbClient:
     """In-memory stand-in for the boto3 DynamoDB client the webhooks table adapter wraps.
 
-    Serves ``get_item`` by id and the ``SET <counter> = if_not_exists(...) + :inc`` counter
-    update. ``read_error`` and ``counter_error`` are raised by the matching request, the
-    way a throttled or rejected table answers.
+    Serves ``get_item`` by id, scans (whole, or filtered by ``field = :field``), ``put_item``,
+    the ``SET active = :active`` update and the ``SET <counter> = if_not_exists(...) + :inc``
+    counter update. ``read_error``, ``write_error`` and ``counter_error`` are raised by the
+    matching request, the way a throttled or rejected table answers.
     """
 
     def __init__(self) -> None:
         self.items: dict[str, dict[str, Any]] = {}
         self.reads = 0
         self.read_error: ClientError | None = None
+        self.write_error: ClientError | None = None
         self.counter_error: ClientError | None = None
 
     def get_item(self, **kwargs: Any) -> dict[str, Any]:
@@ -1006,8 +1048,36 @@ class FakeWebhooksDynamoDbClient:
         item = self.items.get(kwargs["Key"]["id"]["S"])
         return {"Item": dict(item)} if item is not None else {}
 
+    def get_paginator(self, operation: str) -> FakeWebhooksDynamoDbClient:
+        assert operation == "scan"
+        return self
+
+    def paginate(self, **kwargs: Any) -> Iterator[dict[str, Any]]:
+        assert kwargs["TableName"] == "webhooks"
+        self.reads += 1
+        if self.read_error is not None:
+            raise self.read_error
+        items = list(self.items.values())
+        if "FilterExpression" in kwargs:
+            attribute = kwargs["FilterExpression"].split(" = ")[0]
+            wanted = kwargs["ExpressionAttributeValues"][f":{attribute}"]
+            items = [item for item in items if item.get(attribute) == wanted]
+        yield {"Items": [dict(item) for item in items]}
+
+    def put_item(self, **kwargs: Any) -> dict[str, Any]:
+        assert kwargs["TableName"] == "webhooks"
+        if self.write_error is not None:
+            raise self.write_error
+        self.items[kwargs["Item"]["id"]["S"]] = dict(kwargs["Item"])
+        return {}
+
     def update_item(self, **kwargs: Any) -> dict[str, Any]:
         assert kwargs["TableName"] == "webhooks"
+        if kwargs["UpdateExpression"] == "SET active = :active":
+            if self.write_error is not None:
+                raise self.write_error
+            self.items[kwargs["Key"]["id"]["S"]]["active"] = kwargs["ExpressionAttributeValues"][":active"]
+            return {}
         if self.counter_error is not None:
             raise self.counter_error
         counter = re.match(r"SET (\w+) = if_not_exists", kwargs["UpdateExpression"])
@@ -1019,7 +1089,7 @@ class FakeWebhooksDynamoDbClient:
 
 
 class WebhookRecords:
-    """The webhook records the route looks up and counts, seeded and read back through domain values."""
+    """The webhook records the route and the admin surface use, seeded and read back through domain values."""
 
     def __init__(self, client: FakeWebhooksDynamoDbClient) -> None:
         self._client = client
@@ -1031,14 +1101,20 @@ class WebhookRecords:
         channel: str = WEBHOOK_CHANNEL,
         active: bool = True,
         hook_type: str | None = "alert",
+        name: str = "pinned webhook",
+        invocations: int = 0,
+        acknowledgements: int = 0,
     ) -> None:
         """Add one webhook; ``hook_type=None`` stores a record without the attribute, as older webhooks are."""
         item: dict[str, Any] = {
             "id": {"S": webhook_id},
             "channel": {"S": channel},
-            "name": {"S": "pinned webhook"},
+            "name": {"S": name},
+            "created_at": {"S": "2026-11-20 12:00:00"},
+            "user_id": {"S": USER_ID},
             "active": {"BOOL": active},
-            "invocation_count": {"N": "0"},
+            "invocation_count": {"N": str(invocations)},
+            "acknowledged_count": {"N": str(acknowledgements)},
         }
         if hook_type is not None:
             item["hook_type"] = {"S": hook_type}
@@ -1048,6 +1124,20 @@ class WebhookRecords:
         """How many times the route counted an invocation of ``webhook_id``."""
         return int(self._client.items[webhook_id]["invocation_count"]["N"])
 
+    def ids(self) -> list[str]:
+        """The ids of the stored webhooks, oldest first."""
+        return list(self._client.items)
+
+    def is_active(self, webhook_id: str = WEBHOOK_ID) -> bool:
+        """Whether ``webhook_id`` is enabled."""
+        active: bool = self._client.items[webhook_id]["active"]["BOOL"]
+        return active
+
+    def hook_type(self, webhook_id: str) -> str:
+        """The type ``webhook_id`` was created with."""
+        hook_type: str = self._client.items[webhook_id]["hook_type"]["S"]
+        return hook_type
+
     @property
     def reads(self) -> int:
         """How many lookups reached the store."""
@@ -1056,6 +1146,10 @@ class WebhookRecords:
     def fail_reads(self, code: str) -> None:
         """Make every later lookup fail with the AWS error ``code``."""
         self._client.read_error = ClientError({"Error": {"Code": code, "Message": f"{code} from the table"}}, "GetItem")
+
+    def fail_writes(self, code: str) -> None:
+        """Make every later create and enable or disable fail with the AWS error ``code``."""
+        self._client.write_error = ClientError({"Error": {"Code": code, "Message": f"{code} from the table"}}, "PutItem")
 
     def fail_counter_writes(self, code: str) -> None:
         """Make every later invocation-counter write fail with the AWS error ``code``."""
@@ -1272,3 +1366,43 @@ def webhook_surface(routed_slack_client: RoutedSlackEdges, monkeypatch: pytest.M
     mount_webhook_routes(app)
     set_webhook_bot_state(app)
     return WebhookSurface(TestClient(app, client=(WEBHOOK_SENDER_IP, 50000)), WebhookRecords(table), routed_slack_client)
+
+
+# The webhook admin surface: /sre webhooks and the modals it opens, over faked external edges.
+
+
+@dataclass
+class WebhookAdminSurface:
+    """``/sre webhooks`` and its interactions on one Bolt app, over the faked webhook store and Slack edges."""
+
+    slack: LegacyHandlerHarness
+    records: WebhookRecords
+
+    def sre(self, text: str, channel_name: str = "alerts") -> BoltResponse:
+        """Send ``/sre <text>`` from the test channel."""
+        return self.slack.command("sre", text, channel_name=channel_name)
+
+    def open(self, text: str) -> dict[str, Any]:
+        """Send ``/sre <text>`` and return the view it opened."""
+        self.sre(text)
+        opened: dict[str, Any] = self.slack.client.calls_to("views_open")[-1]["view"]
+        return opened
+
+    def posts(self) -> list[dict[str, Any]]:
+        """Every message the bot posted to a channel, in order."""
+        return self.slack.client.calls_to("chat_postMessage")
+
+
+@pytest.fixture
+def webhook_admin_surface(legacy_handler_harness: LegacyHandlerHarness, monkeypatch: pytest.MonkeyPatch) -> WebhookAdminSurface:
+    """``/sre webhooks`` registered beside the legacy handlers, with its external edges faked.
+
+    The edges are the boto3 DynamoDB client under the webhooks table adapter and, from
+    ``legacy_handler_harness``, the Slack Web API and ``response_url``; no internal seam is
+    patched.
+    """
+    # TODO(TASK-37.6.2): rewire the store and the /sre registration to the rebuilt binding's fakes.
+    table = FakeWebhooksDynamoDbClient()
+    monkeypatch.setattr(dynamodb_adapter, "get_aws_client", lambda *args, **kwargs: table)
+    register_sre_command(legacy_handler_harness)
+    return WebhookAdminSurface(slack=legacy_handler_harness, records=WebhookRecords(table))

@@ -64,8 +64,9 @@ submission; `entrypoints/slack_show_views.py` builds the views; `service/fields.
   closed it fails with `not_found`, an expected outcome logged at info.
 - The security flag is a yes/no field anyone who passes the command check may change; a flip
   triggers nothing beyond the record and the notice (decisions/incident-management.md).
-- Severity options are `none`, then `sev-0` to `sev-4`, one list (`SEVERITY_OPTIONS`) shared
-  with the declare form.
+- Severity options are `none`, then `[incident_core] offered_severities` in order, one list
+  (`severity_options`) shared with the declare form and read each time a form is rendered. A
+  stored level outside it is shown and preselects nothing; a form already open keeps its levels.
 
 ## Archive
 
@@ -110,16 +111,18 @@ no platform: the caller passes a `DeclareRequest`, the ports (`DeclarePorts`, bu
 Slack (`entrypoints/slack_declare.py`, views in `slack_declare_views.py`):
 
 - `/incident <name>` (a host root command) opens a loading view on the trigger, then the form
-  (callback `incident.response.declare`): name, product (the report placements), severity with
-  SEV0, security and policy-help questions, the handbook link. Its locale button
+  (callback `incident.response.declare`): name, product (the report placements), severity (the
+  same options), security and policy-help questions, the handbook link. Its locale button
   (`incident.response.locale`, legacy alias `incident_change_locale`) re-renders it in the other
   language, keeping the name.
 - The submission is validated before its single ack (the name's field error in the instance
   languages), then declared with the view id as idempotency key. The success view opens on the
   submission's trigger; a refused record or a missing channel is told to the declarer in a direct
   message; a failed later step posts a warning in the incident channel.
+- `service/alert_triage.py` contributes the triage actions to alerts the webhooks capability posts
+  (`incident.response.alert_call`, `incident.response.alert_ignore`); dark until TASK-37.4.3.
 - The alert buttons (`incident.response.alert_buttons`, legacy alias
-  `handle_incident_action_buttons`, which the webhook producer posts): `call-incident` opens the
+  `handle_incident_action_buttons` for alerts posted before it): `call-incident` opens the
   form named after the alert with its channel and message, which become the source alert;
   `ignore-incident` claims the message (`incident:alert_ignore:<channel>:<ts>`), counts one
   acknowledgement on the first press (`AlertAcknowledgements`, `adapters/alert_acknowledgements.py`
@@ -127,6 +130,27 @@ Slack (`entrypoints/slack_declare.py`, views in `slack_declare_views.py`):
   replaces the buttons with who ignored it.
 - Each handler sends its Sentinel event (`incident_called`, `call_incident_button_pressed`,
   `ignore_incident_button_pressed`) with ids only, through `DeclareEventSink`.
+
+## Timeline capture
+
+`service/capture.py` holds `capture_message` and `remove_message`; `entrypoints/slack_capture.py`
+calls them for a floppy-disk reaction added or removed (`reaction_added`, `reaction_removed`). Any
+other emoji is only acknowledged.
+
+- The incident is found by its record, so a conversation without one does nothing and calls no
+  Slack API. A capture is the exact reacted-to message, a thread reply included.
+- The timeline record is written (or removed, by key and with no read) first: a failed record write
+  stops. The report's timeline follows; its failure is told to the person who reacted and never
+  rolls the record back. An incident without a report skips that step and says so.
+- A delivery is claimed on its event id (`incident.response:timeline_capture:<event_id>`), completed
+  when it ends and freed when it fails, so a redelivered capture never brings back a removed entry.
+- A bot post without a user is saved under its bot name, an author without a real name under the user
+  id, and a message that holds no text under its link.
+- Whoever reacted gets one private notice in the instance languages when the change failed, could not
+  be confirmed (a timeout, or an error the ports do not classify), skipped the report, or could not be
+  looked up. Look for `incident_capture_step_failed`, `incident_capture_lookup_failed`,
+  `incident_capture_notice_failed` and `incident_timeline_update_failed`.
+- Delivery is not durable: recover a missing entry from Slack and the document's version history.
 
 ## Layout
 
@@ -143,14 +167,15 @@ Slack (`entrypoints/slack_declare.py`, views in `slack_declare_views.py`):
   language, or the instance languages when the payload names none (decisions/languages.md).
 - `service/status.py`: `change_status`; `service/fields.py`: `update_fields`; `service/roles.py`:
   `assign_roles`; `service/archive.py`: `archive_incident`; `service/declare.py`: `declare`;
-  `service/conversation.py`: `ensure_conversation`.
+  `service/conversation.py`: `ensure_conversation`;
+  `service/capture.py`: `capture_message` and `remove_message`.
 - `interfaces.py`: `ArchiveEventSink` and `ArchivedEvent`, and `DeclareEventSink`,
   `adapters/sentinel.py` implements both; `AlertAcknowledgements`,
   `adapters/alert_acknowledgements.py` implements it;
   `Claims` (async claims), `adapters/claims.py` implements it over the `IdempotencyStore`;
   `DeclareTexts`, the declare's words, which the cutover's entry points render.
-- `providers.py`: the core report, list projection, conversation, video call, placement schedule
+- `providers.py`: the core report, transcript reader, list projection, conversation, video call, placement schedule
   lookup and legacy roles reader, the on-call lookup, claims over the scope's conditional-write
-  store, the declare policy and ports, the alert acknowledgements, and the archive and declare
+  store, the capture ports, the declare policy and ports, the alert acknowledgements, and the archive and declare
   event sinks, the services use; tests substitute them here.
 - `settings.py`, `legacy_upgrade_job.py`: see the umbrella README.

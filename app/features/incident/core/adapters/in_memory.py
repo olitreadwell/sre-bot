@@ -5,11 +5,11 @@ nothing is stored, state changes only from the expected state, a repeat of a
 write that landed is a conflict, newest first. ``InMemoryIncidentStore``: the incident reads
 with the same classifications as ``RecordIncidentStore``, and the field writes with
 its validation, replay and open-list rules. ``InMemoryTimelineStore``: one entry
-per key, a repeat a replay that succeeds. ``InMemoryIncidentReport``:
+per key, a repeat a replay that succeeds, removing an absent one a success. ``InMemoryIncidentReport``:
 the ``GoogleDocsIncidentReport`` rules (Google references only, unknown reports not
 found, empty document ids refused naming the key, no draft copy without content; the
 timeline holds one entry per message link, a message without a link or a system entry
-unsupported, and an unknown report's timeline unreadable).
+unsupported).
 ``InMemoryIncidentConversation``: the ``SlackIncidentConversation`` rules (Slack
 references only, unknown conversations not found, archived or non-member
 conversations not writable and refusing writes, repeated archives and empty
@@ -95,10 +95,15 @@ class InMemoryTimelineStore(TimelineStore):
     def __init__(self) -> None:
         self._entries: dict[tuple[str, str], TimelineEntry] = {}
 
-    def append(self, entry: TimelineEntry) -> OperationResult[TimelineEntry]:
+    async def append(self, entry: TimelineEntry) -> OperationResult[TimelineEntry]:
         """Store ``entry`` unless its key is taken; a taken key is a replay that succeeds."""
         self._entries.setdefault((entry.incident_id, entry_key(entry.posted_at, entry.entry_id)), entry)
         return OperationResult.success(data=entry)
+
+    async def remove(self, incident_id: str, *, posted_at: datetime, entry_id: str) -> OperationResult[None]:
+        """Drop the entry at this key; an absent one succeeds."""
+        self._entries.pop((incident_id, entry_key(posted_at, entry_id)), None)
+        return OperationResult.success()
 
     def entries(self, incident_id: str) -> tuple[TimelineEntry, ...]:
         """Return the incident's entries in key order (time, then id)."""
@@ -308,7 +313,7 @@ class InMemoryIncidentStore(IncidentStore):
         updated = self._write(stored, apply_changes(stored, changes))
         entry = severity_entry(stored, updated, by=by, at=at)
         if entry is not None:
-            self.timeline.append(entry)
+            await self.timeline.append(entry)
         return OperationResult.success(data=updated)
 
     async def set_roles(self, incident_id: str, roles: Mapping[IncidentRole, str | None]) -> OperationResult[Incident]:
@@ -502,7 +507,7 @@ class InMemoryIncidentReport:
         )
 
     async def append_timeline_entry(self, report: ReportReference, entry: TimelineEntry) -> OperationResult[None]:
-        """Hold ``entry`` once per message link on a known report; an unknown report is unreadable, as the adapter says."""
+        """Hold ``entry`` once per message link on a known report; an unknown report is NOT_FOUND."""
         if report.system is not WorkplaceSystem.GOOGLE:
             return _report_unsupported(report)
         url = timeline_entry_url(entry)
@@ -510,7 +515,7 @@ class InMemoryIncidentReport:
             return _unholdable_timeline_entry()
         stored = self._reports.get(report.vendor_id)
         if stored is None:
-            return _unreadable_report()
+            return _no_such_report()
         stored.timeline.setdefault(timeline_message_key(url), entry)
         return OperationResult.success()
 
@@ -522,7 +527,7 @@ class InMemoryIncidentReport:
             return _unholdable_timeline_entry()
         stored = self._reports.get(report.vendor_id)
         if stored is None:
-            return _unreadable_report()
+            return _no_such_report()
         stored.timeline.pop(timeline_message_key(message.url), None)
         return OperationResult.success()
 
@@ -535,10 +540,6 @@ def _unholdable_timeline_entry[T]() -> OperationResult[T]:
     return OperationResult.permanent_error(
         "The report timeline holds captured messages identified by their link", ErrorCode.UNSUPPORTED_OPERATION
     )
-
-
-def _unreadable_report[T]() -> OperationResult[T]:
-    return OperationResult.transient_error("Document could not be read", error_code=ErrorCode.DOCUMENT_UNREADABLE)
 
 
 def _report_unsupported[T](report: ReportReference) -> OperationResult[T]:

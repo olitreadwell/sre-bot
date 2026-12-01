@@ -9,7 +9,7 @@ redaction_extra_keys = []
 [server]
 public_base_url = "http://127.0.0.1:8000"
 sre_test_channel_id = ""
-webhook_max_body_bytes = 262144
+max_body_bytes = 524288
 
 [security]
 # Trusted JWT issuers: one [[security.issuers]] entry each, with issuer,
@@ -159,10 +159,12 @@ record_ttl_seconds = 3600
 in_progress_ttl_seconds = 300
 
 [notify]
-# The GC Notify request timeout. The API host is the [notify.tenant] entry (api_url), named in the
+# The GC Notify per-attempt timeout and the retries of a connection that never opened (a sent
+# revocation is never repeated). The API host is the [notify.tenant] entry (api_url), named in the
 # deployment's environment file; with no entry Notify is not configured. The credentials are secrets
 # from NOTIFY__SRE_USER_NAME and NOTIFY__SRE_CLIENT_SECRET.
 timeout_seconds = 60.0
+connect_retries = 2
 
 [opsgenie]
 # The Opsgenie per-attempt timeout and the retries of a connection that never opened (every call is
@@ -207,6 +209,13 @@ lease_hold_margin_seconds = 5
 [notify_api_key_leak]
 channel_id = ""
 oncall_group_id = ""
+# The revocation and the announcement run inside [webhooks] inline_processing_deadline_seconds: together they
+# stay below it. The inbox retries what fails.
+revoke_timeout_seconds = 2.0
+connect_retries = 0
+post_timeout_seconds = 2
+# The longest value from a report an announcement shows.
+max_value_chars = 200
 
 [atip]
 # The channel a new ATIP request is announced in; empty means none.
@@ -233,6 +242,10 @@ timeline_update_attempts = 3
 conversation_name_attempts = 5
 # Whether conversation names start incident-dev- instead of incident- (non-production files say true).
 dev_conversation_names = false
+# The severity levels (0 to 4, 0 the most severe) offered when an incident is declared or its
+# severity changed, in display order; unset is always offered. A stored level outside the list
+# stays valid and is shown.
+offered_severities = [0, 1, 2, 3, 4]
 folder_id = ""
 report_template_id = ""
 list_sheet_id = ""
@@ -303,6 +316,7 @@ oncall_sync = true
 oncall = true
 ai_writing = true
 webhooks = true
+notify_key_leak = true
 
 [plugins.cloud_operations]
 # No plugin yet: the AWS surfaces are still legacy modules (TASK-88).
@@ -341,3 +355,31 @@ max_loop_iterations = 100
 max_render_chars = 3000
 max_context_depth = 10
 email_lookups_per_message = 10
+post_attempt_timeout_seconds = 2
+# Ingest and the inbox (decisions/webhooks.md Pipeline): tables, deadlines, leases, retention and retries.
+instances_table_name = "webhooks"
+inbox_table_name = "sre_bot_webhook_inbox"
+inbox_ttl_seconds = 604800
+inline_processing_deadline_seconds = 5.0
+processing_lease_margin_seconds = 30
+unavailable_retry_after_seconds = 30
+retry_base_seconds = 30
+retry_max_seconds = 3600
+retry_max_attempts = 8
+sweeper_interval_seconds = 60
+sweeper_lease_ttl_seconds = 300
+sweeper_batch_size = 25
+# Wire protocols: body caps, media types and strict JSON depth.
+aws_sns_max_body_bytes = 524288
+legacy_slack_json_max_body_bytes = 262144
+aws_sns_content_types = ["text/plain", "application/json"]
+legacy_slack_json_content_types = ["application/json"]
+max_json_depth = 64
+max_envelope_bytes = 358400
+idempotency_key_max_chars = 255
+# SNS: replay bound and the certificate and confirmation fetches.
+sns_max_message_age_seconds = 86400
+sns_fetch_timeout_seconds = 3.0
+sns_connect_retries = 2
+sns_certificate_cache_ttl_seconds = 86400
+sns_certificate_cache_size = 32

@@ -1,4 +1,4 @@
-"""The incident.response plugin: its requirements, the new-incident policy check, its Slack commands and the incident legacy upgrade job.
+"""The incident.response plugin: its requirements, the new-incident policy check, its Slack commands and listeners, and the incident legacy upgrade job.
 
 The entry point names this module, not the package, because the host
 configuration phase and the legacy modules read ``response/settings.py`` before
@@ -13,6 +13,7 @@ from pathlib import Path
 
 import structlog
 
+from capabilities.webhooks.api import EventConsumer
 from contracts.i18n.resources import I18nResourceRegistrar, I18nResourceSpec
 from contracts.plugins.namespace import hookimpl
 from contracts.plugins.requirements import Requirement
@@ -23,6 +24,7 @@ from features.incident.common.settings import get_incident_core_settings
 from features.incident.core.api import resolve_new_incident_system
 from features.incident.response.entrypoints import slack
 from features.incident.response.legacy_upgrade_job import run_legacy_upgrade
+from features.incident.response.service.alert_triage import AlertTriageConsumer
 from features.incident.response.settings import UpgradeMode, get_incident_response_settings
 
 logger = structlog.get_logger()
@@ -57,12 +59,18 @@ def startup_warmup(logger: structlog.stdlib.BoundLogger, systems: ConfiguredSyst
 
 @hookimpl
 def register_slack_commands(registrar: SlackCommandRegistrar) -> None:
-    """Register the incident commands under ``/sre incident`` and ``/incident`` with the declare form and alert buttons.
+    """Register the incident commands under ``/sre incident`` and ``/incident`` with the declare form, alert buttons and reaction listeners.
 
     Args:
         registrar: Slack command registrar.
     """
     slack.register(registrar)
+
+
+@hookimpl
+def register_webhook_consumers() -> tuple[EventConsumer, ...]:
+    """Contribute the triage actions to posted webhook alerts."""
+    return (AlertTriageConsumer(),)
 
 
 @hookimpl

@@ -11,17 +11,21 @@ from contracts.languages import LanguagePolicy
 from contracts.records import RecordStore
 from contracts.workplace import ConfiguredSystems, WorkplaceSystem
 from features.incident.common.settings import get_incident_core_settings
+from features.incident.common.vocabulary import Severity
 from features.incident.core.api import (
     IncidentConversation,
     IncidentListProjection,
     IncidentReport,
+    IncidentTranscriptReader,
     LegacyRolesReader,
     PlacementScheduleLookup,
     VideoCall,
     build_incident_store,
+    build_timeline_store,
     get_incident_conversation,
     get_incident_list_projection,
     get_incident_report,
+    get_incident_transcript_reader,
     get_legacy_roles_reader,
     get_placement_schedule_lookup,
     get_video_call,
@@ -30,6 +34,7 @@ from features.incident.response.adapters.alert_acknowledgements import RecordSto
 from features.incident.response.adapters.claims import ThreadedClaims
 from features.incident.response.adapters.sentinel import SentinelArchiveEventSink, SentinelDeclareEventSink
 from features.incident.response.interfaces import AlertAcknowledgements, ArchiveEventSink, Claims, DeclareEventSink
+from features.incident.response.service.capture import CapturePorts
 from features.incident.response.service.declare import ChatSurface, DeclarePolicy, DeclarePorts
 from features.incident.response.settings import get_incident_response_settings
 
@@ -47,6 +52,11 @@ def incident_list_projection() -> IncidentListProjection:
 def incident_conversation() -> IncidentConversation:
     """Return the process-wide ``IncidentConversation``."""
     return get_incident_conversation()
+
+
+def incident_transcript_reader() -> IncidentTranscriptReader:
+    """Return the process-wide ``IncidentTranscriptReader``."""
+    return get_incident_transcript_reader()
 
 
 def video_call() -> VideoCall:
@@ -69,6 +79,11 @@ def placement_schedule_lookup() -> PlacementScheduleLookup:
     return get_placement_schedule_lookup()
 
 
+def offered_severities() -> tuple[Severity, ...]:
+    """Return the severity levels offered for a new choice, in display order, read now."""
+    return get_incident_core_settings().offered_severities
+
+
 def oncall_lookup() -> OnCallLookup:
     """Return the on-call capability's lookup."""
     return get_oncall_lookup()
@@ -77,6 +92,18 @@ def oncall_lookup() -> OnCallLookup:
 def claims(store: ConditionalWriteStore) -> Claims:
     """Return claims over the scope's conditional-write store, failing closed."""
     return ThreadedClaims(store)
+
+
+def capture_ports(records: RecordStore, claims_store: ConditionalWriteStore, systems: ConfiguredSystems) -> CapturePorts:
+    """Return the ports one timeline capture or removal runs through, built over the scope's stores."""
+    settings = get_incident_core_settings()
+    return CapturePorts(
+        incidents=build_incident_store(records, systems, settings),
+        timeline=build_timeline_store(records, settings),
+        reports=incident_report(),
+        transcripts=incident_transcript_reader(),
+        claims=claims(claims_store),
+    )
 
 
 def declare_policy() -> DeclarePolicy:

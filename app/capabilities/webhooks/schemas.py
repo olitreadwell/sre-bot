@@ -1,17 +1,20 @@
-"""The sender-kind file model: the untrusted-input boundary for ``webhooks/sender-kinds`` files.
+"""The capability's untrusted-input boundary: the sender-kind file model and the protocol envelopes.
 
 A sender kind is provisioned content (decisions/provisioned-content.md): this model
 validates every file, its JSON Schema is exported to ``app/content/schemas/`` and
 ``build_sender_kind`` turns a valid file into the frozen ``SenderKind`` the engines read.
 Checks that need the [webhooks] limits, compile a path or parse a template raise ValueError,
 so the loader reports the file and the field.
+
+The SNS envelope is a discriminated union on ``Type`` (decisions/webhooks.md 2 Three layers):
+a body that fits none of the variants fails its protocol's decode, and no other model is tried.
 """
 
 from collections.abc import Callable
 from typing import Annotated, Literal, Self
 
 from liquid import Template
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, field_validator, model_validator
 
 from capabilities.webhooks.domain.events import EventType
 from capabilities.webhooks.domain.extraction import compile_path
@@ -31,7 +34,7 @@ from capabilities.webhooks.domain.limits import WebhookLimits
 from capabilities.webhooks.domain.rendering import parse_template
 from capabilities.webhooks.domain.values import normalise_https_url
 from capabilities.webhooks.settings import content_settings
-from contracts.content import ContentDocument
+from contracts.content import ContentDocument, ContentKind
 
 SENDER_KINDS_OWNER = "webhooks"
 SENDER_KINDS_NAME = "sender-kinds"
@@ -104,11 +107,15 @@ class FieldFile(_Strict):
     allowed_hosts: list[str] = Field(
         default_factory=list, description="For a url field: the hosts a link may point at; any https host when empty."
     )
+    json_path: str | None = Field(
+        default=None, description="When path selects a string holding JSON: the singular query of the value inside it."
+    )
 
-    @field_validator("path")
+    @field_validator("path", "json_path")
     @classmethod
-    def _singular(cls, path: str) -> str:
-        compile_path(path)
+    def _singular(cls, path: str | None) -> str | None:
+        if path is not None:
+            compile_path(path)
         return path
 
     @field_validator("allowed_hosts")
@@ -137,10 +144,27 @@ class LocalizedTemplateFile(_Strict):
 
 
 class LinkFile(_Strict):
-    """A link from a url field, under fixed wording that names no payload field."""
+    """A link from a url field or a url template, under fixed wording that names no payload field."""
 
-    field: str = Field(pattern=FIELD_NAME_PATTERN, description="The url field the link points at.")
+    field: str | None = Field(default=None, pattern=FIELD_NAME_PATTERN, description="The url field the link points at.")
+    url: str | None = Field(default=None, description="A template of the link's https URL, instead of a field.")
+    allowed_hosts: list[str] = Field(
+        default_factory=list, description="For a url template, required: the hosts the rendered URL may point at."
+    )
     label: LocalizedTemplateFile = Field(description="The link's label in every supported language.")
+
+    @field_validator("allowed_hosts")
+    @classmethod
+    def _punycode_hosts(cls, hosts: list[str]) -> list[str]:
+        return _hosts(hosts, _limits())
+
+    @model_validator(mode="after")
+    def _one_form(self) -> Self:
+        if (self.field is None) == (self.url is None):
+            raise ValueError("a link sets exactly one of 'field' and 'url'")
+        if (self.url is None) == bool(self.allowed_hosts):
+            raise ValueError("a link sets allowed_hosts with 'url', and only with it")
+        return self
 
 
 class AlertFile(_Strict):
@@ -177,6 +201,11 @@ class SenderKindFile(ContentDocument):
     )
     suppress: bool = Field(default=False, description="Match and post nothing.")
     mentions: bool = Field(default=False, description="Turn email addresses in the text into mentions.")
+    sensitive: bool = Field(
+        default=False,
+        description="The payload holds a secret: only the handler receives it, no wording may name a field, "
+        "a fallback shows no body, and the stored payload is dropped once handled.",
+    )
 
     @model_validator(mode="after")
     def _within_limits(self) -> Self:
@@ -199,6 +228,10 @@ class SenderKindFile(ContentDocument):
         if self.alert is not None and self.event is not EventType.ALERT:
             raise ValueError("alert values apply to event alert only")
         for link in self.links:
+            if link.field is None:
+                continue
+            if self.sensitive:
+                raise ValueError("a sensitive kind links to no payload field")
             spec = self.fields.get(link.field)
             if spec is None or spec.type is not FieldType.URL:
                 raise ValueError(f"link field {link.field!r} is not an extracted url field")
@@ -210,7 +243,7 @@ class SenderKindFile(ContentDocument):
         names = frozenset(self.fields)
         for location, source, allow_fields in self._template_sources():
             try:
-                parse_template(source, limits, field_names=names, allow_fields=allow_fields)
+                parse_template(source, limits, field_names=names, allow_fields=allow_fields and not self.sensitive)
             except ValueError as error:
                 raise ValueError(f"{location}: {error}") from None
         return self
@@ -224,6 +257,8 @@ class SenderKindFile(ContentDocument):
             if self.templates.details is not None:
                 sources.append(("templates.details", self.templates.details, True))
         for index, link in enumerate(self.links):
+            if link.url is not None:
+                sources.append((f"links.{index}.url", link.url, True))
             sources += [(f"links.{index}.label.{lang}", text, False) for lang, text in link.label.by_language().items()]
         if self.alert is not None:
             for name in ("status", "severity", "dedup_key"):
@@ -267,17 +302,27 @@ def build_sender_kind(document: SenderKindFile) -> SenderKind:
                 type=spec.type,
                 required=spec.required,
                 allowed_hosts=frozenset(spec.allowed_hosts),
+                json_path=compile_path(spec.json_path) if spec.json_path is not None else None,
             )
             for name, spec in document.fields.items()
         ),
         title=localized(templates.title) if templates else None,
         summary=localized(templates.summary) if templates else None,
         details=template(templates.details) if templates and templates.details is not None else None,
-        links=tuple(LinkSpec(field=link.field, label=localized(link.label, allow_fields=False)) for link in document.links),
+        links=tuple(
+            LinkSpec(
+                label=localized(link.label, allow_fields=False),
+                field=link.field,
+                url=template(link.url) if link.url is not None else None,
+                allowed_hosts=frozenset(link.allowed_hosts),
+            )
+            for link in document.links
+        ),
         alert=_alert(document, template),
         handler=document.handler,
         suppress=document.suppress,
         mentions=document.mentions,
+        sensitive=document.sensitive,
     )
 
 
@@ -319,3 +364,64 @@ def _hosts(hosts: list[str], limits: WebhookLimits) -> list[str]:
             raise ValueError(f"allowed host {host!r} is not a host name")
         normalised.append(url.removeprefix("https://").removesuffix("/"))
     return normalised
+
+
+def sender_kinds_content_kind() -> ContentKind[SenderKindFile, SenderKind]:
+    """The sender-kind content kind: its file model, its builder and its limits.
+
+    The plugin registers it and the extension point reads the loaded kinds through it; the
+    catalogue keys items by the kind's owner and name, so both see the same items.
+    """
+    settings = content_settings()
+    return ContentKind(
+        owner=SENDER_KINDS_OWNER,
+        name=SENDER_KINDS_NAME,
+        model=SenderKindFile,
+        build=build_sender_kind,
+        max_file_bytes=settings.max_kind_file_bytes,
+        max_items=settings.max_kinds,
+    )
+
+
+class _SnsEnvelope(BaseModel):
+    """Fields every SNS message carries; unknown fields are ignored, every known one is strict text."""
+
+    model_config = ConfigDict(extra="ignore", strict=True, frozen=True)
+
+    MessageId: str = Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9-]+$")
+    TopicArn: str = Field(min_length=1, max_length=1024)
+    Message: str
+    Timestamp: str = Field(min_length=1, max_length=64)
+    SignatureVersion: str = Field(min_length=1, max_length=8)
+    Signature: str = Field(min_length=1, max_length=4096)
+    SigningCertURL: str = Field(min_length=1, max_length=2048)
+
+
+class SnsNotification(_SnsEnvelope):
+    """A message published to the topic."""
+
+    Type: Literal["Notification"]
+    Subject: str | None = Field(default=None, max_length=100)
+    UnsubscribeURL: str | None = Field(default=None, max_length=2048)
+
+
+class SnsSubscriptionConfirmation(_SnsEnvelope):
+    """SNS asks the endpoint to confirm a subscription."""
+
+    Type: Literal["SubscriptionConfirmation"]
+    Token: str = Field(min_length=1, max_length=2048)
+    SubscribeURL: str = Field(min_length=1, max_length=2048)
+
+
+class SnsUnsubscribeConfirmation(_SnsEnvelope):
+    """SNS reports that the subscription was removed."""
+
+    Type: Literal["UnsubscribeConfirmation"]
+    Token: str = Field(min_length=1, max_length=2048)
+    SubscribeURL: str = Field(min_length=1, max_length=2048)
+
+
+type SnsMessage = Annotated[
+    SnsNotification | SnsSubscriptionConfirmation | SnsUnsubscribeConfirmation, Field(discriminator="Type")
+]
+SNS_MESSAGE = TypeAdapter[SnsMessage](SnsMessage)

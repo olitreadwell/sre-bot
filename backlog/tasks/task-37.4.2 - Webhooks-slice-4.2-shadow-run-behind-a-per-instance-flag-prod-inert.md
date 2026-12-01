@@ -4,6 +4,7 @@ title: 'Webhooks slice 4.2: shadow run behind a per-instance flag (prod, inert)'
 status: To Do
 assignee: []
 created_date: '2026-11-25T20:48:00Z'
+updated_date: '2026-11-30T18:55:00Z'
 labels:
   - migration
   - webhooks
@@ -11,6 +12,8 @@ labels:
 milestone: m-4
 dependencies:
   - TASK-37.4.1
+  - TASK-37.2.4
+  - TASK-198
 references:
   - decisions/webhooks.md
   - decisions/migration.md
@@ -42,4 +45,17 @@ Change notice: none (inert); an internal ops note only (packet section 7.4).
 - [ ] #4 The passthrough-hardening fields and instances receiving more than one protocol are fingerprinted per instance (test)
 - [ ] #5 The TASK-36.2 pins pass unchanged with every instance on legacy or shadow (test)
 - [ ] #6 An internal ops note says how to move an instance to shadow and how to read the results (review)
+- [ ] #7 The webhooks/sender-kinds content kind becomes required (required=True), so a deployment that mounts the route with no kinds fails boot naming the kind (moved from TASK-37.3 AC #1; boot semantics ship with this PR) (test)
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+2026-11-27 (TASK-37.2.2 planning, human-approved): mounting the route needs the inbox table (TASK-37.2.4, row 22.3a) and the received-bytes body cap with a ceiling above the SNS cap (TASK-198, row 22.3b), both merged first.
+
+2026-11-27 (TASK-37.2.2 implementation): the router is capabilities/webhooks/entrypoints/http.py (router, get_ingress), built and tested but not included; include it through register_routes here. Each new-path delivery logs webhook_received with the instance_ref and the passthrough-hardening fingerprint (field names only), which AC #4 can aggregate.
+
+2026-11-30 hand-off from TASK-37.3 (plan v2, human-approved): the reviewed differences start from that plan's section 5; a sensitive kind's shadow result holds digests only and runs no handler.
+
+2026-11-30 hand-off from TASK-37.3.1 (plan v2 R1-R5, human-approved): the reviewed differences gain the leak kind's broader match (the gcntfy- prefix) and its not-found wording (Notify answers 200 for any lookup failure, so never 'already revoked').
+<!-- SECTION:NOTES:END -->

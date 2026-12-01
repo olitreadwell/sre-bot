@@ -8,6 +8,7 @@ dependencies = [
     "blinker>=1.9.0",
     "boto3>=1.43.116",
     "botocore>=1.43.116",
+    "cryptography>=50.0.2",
     "fastapi>=0.156.8",
     "geoip2>=5.3.0",
     "google-api-python-client>=2.201.0",
@@ -51,6 +52,13 @@ rant = "packages.rant"
 oncall = "capabilities.oncall.plugin"
 ai_writing = "capabilities.ai_writing.plugin"
 webhooks = "capabilities.webhooks.plugin"
+notify_key_leak = "features.notify_key_leak.plugin"
+
+# Dependency cooldown (decisions/toolchain.md). A security fix inside the window:
+# docs/runbooks/lock-a-security-fix-inside-the-cooldown.md.
+[tool.uv]
+required-version = ">=0.12.12"
+exclude-newer = "7 days"
 
 [tool.ruff]
 target-version = "py314"
@@ -216,12 +224,12 @@ build-backend = "hatchling.build"
 
 [dependency-groups]
 dev = [
-    "ruff==0.17.5",
+    "ruff==0.17.6",
     "mypy==2.4.1",
     "pytest==9.2.0",
     "pytest-asyncio==1.5.0",
-    "pytest-env==1.8.5",
-    "coverage==7.17.3",
+    "pytest-env==1.8.7",
+    "coverage==7.17.5",
     "pytest-cov==7.1.0",
     "freezegun==1.5.5",
     "requests-mock==1.12.1",
@@ -360,6 +368,7 @@ modules = [
     "packages.geolocate",
     "features.cloud_operations",
     "features.incident",
+    "features.notify_key_leak",
     "features.talent",
     "packages.oncall_sync",
     "packages.rant",
@@ -458,6 +467,7 @@ protected_modules = [
     "capabilities.oncall.plugin",
     "capabilities.ai_writing.plugin",
     "capabilities.webhooks.plugin",
+    "features.notify_key_leak.plugin",
 ]
 allowed_importers = []
 unmatched_ignore_imports_alerting = "error"
@@ -479,7 +489,6 @@ unmatched_ignore_imports_alerting = "error"
 ignore_imports = [
     # Seeded 2026-11-16 by TASK-146.1.1. Shrink-only: remove an entry when its import is gone; never add one.
     "jobs.scheduled_tasks -> integrations.opsgenie",  # TASK-127
-    "modules.incident.on_call -> integrations.opsgenie",  # TASK-145.7.10
     "packages.oncall_sync.adapters.opsgenie -> integrations.opsgenie",  # TASK-146.2
 ]
 
@@ -497,13 +506,19 @@ allowed_importers = ["server", "capabilities.ai_writing.adapters.openai"]
 id = "webhooks-core-no-slack"
 name = "(p) the webhooks capability core imports no Slack SDK; Slack shapes live only in its adapters"
 # decisions/webhooks.md Checks: no slack_sdk or WebClient import and no Block Kit construction in the
-# capability core. List each core module here as it lands; adapters/ is the only exception.
+# capability core. List each core module here as it lands; adapters/ and the composition root
+# providers.py (imported only by entrypoints and jobs) are the only exceptions. Indirect imports
+# count, so no core module reaches the SDK through an adapter either.
 type = "forbidden"
 source_modules = [
     "capabilities.webhooks.api",
     "capabilities.webhooks.domain",
+    "capabilities.webhooks.hookspecs",
+    "capabilities.webhooks.interfaces",
     "capabilities.webhooks.plugin",
     "capabilities.webhooks.schemas",
+    "capabilities.webhooks.service",
     "capabilities.webhooks.settings",
+    "capabilities.webhooks.store",
 ]
 forbidden_modules = ["slack_sdk", "slack_bolt"]
