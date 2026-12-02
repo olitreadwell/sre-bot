@@ -4,7 +4,7 @@ title: Move the report draft into incident/postmortem and delete scribe
 status: To Do
 assignee: []
 created_date: 2026-10-09 16:43
-updated_date: '2026-11-20T22:06:00Z'
+updated_date: '2026-12-01T16:46:00Z'
 labels:
   - incident
   - features
@@ -14,6 +14,7 @@ dependencies:
   - TASK-145.9
   - TASK-145.10
   - TASK-145.10.6
+  - TASK-145.9.4.3
 references:
   - https://github.com/cds-snc/sre-bot/issues/1689
 parent_task_id: TASK-145
@@ -46,7 +47,7 @@ THIS SLICE
 - [ ] #1 /sre incident draft is handled by postmortem/report.py; features/incident/scribe no longer exists and incident.scribe is not an entry point
 - [ ] #2 The umbrella layers contract is response | comms | postmortem above core above common with exhaustive = true
 - [ ] #3 The import-linter ignore list has not grown; every renamed entry maps to an existing module
-- [ ] #4 The draft command's behaviour and output are unchanged (existing tests pass under their new names)
+- [ ] #4 The draft command's behaviour and output are unchanged (existing tests pass under their new names), except the security confirmation of AC #8
 - [ ] #5 ruff, mypy (no new errors in touched files), lint-imports and pytest tests --ignore=tests/smoke pass
 - [ ] #6 core/adapters/google_docs.py holds no draft rules: body rendering, PR linking, banner and title text, the doubled-value fix and the template profile live in postmortem. IncidentReport.write_draft_copy takes a neutral block body and a template profile, and the draft output is unchanged
 - [ ] #7 The draft lives in postmortem/service/report.py and postmortem/service/prompt.py, rendering and the template profile in postmortem/domain.py; make check-package-shape passes with no new baseline entry
@@ -107,6 +108,12 @@ A missed import breaks the draft command at boot; the lifespan test catches it. 
 2026-11-09 (human): ruled. The moved text-generation use is optional: it asks is_available() (TASK-25.10.2) and answers with an unavailable message otherwise. The plugin it moves into declares no text-generation requirement. TASK-172's 'scribe requires it' holds only while scribe exists. Record it in plugin-architecture.md and plugins.md with this task's PR.
 
 2026-11-19 (human, #1877 review of TASK-25.10.2): the text-generation capability is named ai_writing: capabilities/ai_writing, Protocol AIWriter with is_available() and write(source, *, instructions, max_output_tokens=None), get_ai_writer(), error code AI_WRITING_UNAVAILABLE, log events openai_write_*. Its purpose is AI-written text only; any other AI use is a separate capability named for its purpose (plugin-architecture.md). Read 'text generation', TextGenerator and generate in this task as AI writing, AIWriter and write.
+
+2026-11-30 (human, TASK-145.9.3 approval): the draft settings (INCIDENT_DRAFT__*) become [incident_postmortem] keys, and the draft's zone is [incident_core] time_zone (configuration.md), checked at boot, so the UTC fallback goes.
+
+2026-12-01 (human, TASK-145.9.4 assessment): the confirmation is the button on the private refusal that summarize gets in TASK-145.9.4.2, reused; AC #4 reworded (it contradicted AC #8); the core renderer already replaced draft's copy (TASK-145.9.4.1); the organisation switch TASK-145.9.4.3 lands first.
+
+2026-12-01 (human, TASK-145.9.4.3): scribe draft already refuses a security incident or an unreadable flag when [incident_core] security_incident_ai is off (scribe/service.py _switched_off_refusal, TODO(TASK-145.11)). This task makes the guard call unconditional, adds the button of AC #8 (offered only when the check is not switched_off) and keeps user_id; delete the line in incident-management.md's tolerated list.
 <!-- SECTION:NOTES:END -->
 
 ## Comments

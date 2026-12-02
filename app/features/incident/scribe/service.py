@@ -1,4 +1,4 @@
-"""Platform-agnostic incident scribe logic: drafting and summarizing.
+"""Platform-agnostic incident scribe logic: drafting.
 
 Drafting: the incident document created at channel creation is a template:
 each heading is followed by guidance describing what belongs in that section.
@@ -15,11 +15,6 @@ core command check, takes the report the record references, reads the
 conversation's transcript through the incident core ``IncidentTranscriptReader``
 and drafts from it.
 
-Summarizing: ``summarize_incident_conversation`` reads the conversation's
-transcript through the same ``IncidentTranscriptReader`` and delegates to the
-``AIWriter`` to produce a catch-up summary for a responder joining
-an incident channel.
-
 This module is deliberately free of Slack, HTTP, and Google SDK imports: it
 consumes domain values and Protocols and returns an ``OperationResult`` so any
 platform adapter can reuse it.
@@ -31,7 +26,6 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from itertools import pairwise
 from typing import Any
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import structlog
 
@@ -43,6 +37,7 @@ from capabilities.ai_writing.api import (
     get_ai_writer,
 )
 from contracts.operations import ErrorCode, OperationResult, OperationStatus
+from features.incident.common.settings import SecurityIncidentAI, get_incident_core_settings
 from features.incident.core.api import (
     ConversationReference,
     DocumentField,
@@ -53,17 +48,14 @@ from features.incident.core.api import (
     ReportReference,
     SectionDraft,
     TranscriptMessage,
+    check_security_confirmation,
     find_incident_for_conversation,
     get_incident_report,
     get_incident_transcript_reader,
+    render_transcript,
 )
 from features.incident.scribe.domain import AI_AUTHOR, DraftedDocument
-from features.incident.scribe.settings import (
-    IncidentDraftSettings,
-    IncidentSummarySettings,
-    get_incident_draft_settings,
-    get_incident_summary_settings,
-)
+from features.incident.scribe.settings import IncidentDraftSettings, get_incident_draft_settings
 
 logger = structlog.get_logger()
 
@@ -72,6 +64,7 @@ DOCUMENT_UNREADABLE_CODE = "DOCUMENT_UNREADABLE"
 EMPTY_HISTORY_CODE = "EMPTY_HISTORY"
 DRAFT_UNPARSEABLE_CODE = "DRAFT_UNPARSEABLE"
 NO_ANSWERS_CODE = "NO_ANSWERS"
+_SECURITY_ACTION = "draft"
 CREATE_FAILED_CODE = "CREATE_FAILED"
 
 _DRAFT_INSTRUCTIONS = """\
@@ -233,6 +226,7 @@ async def draft_incident_document_from_conversation(
     incidents: IncidentStore,
     conversation: ConversationReference,
     *,
+    user_id: str,
     limit: int | None = None,
     on_started: Callable[[], None] | None = None,
     reader: IncidentTranscriptReader | None = None,
@@ -246,6 +240,7 @@ async def draft_incident_document_from_conversation(
     Args:
         incidents: The incident store the caller built in its service scope.
         conversation: The conversation the command came from.
+        user_id: Platform user id of the responder asking.
         limit: Maximum number of messages to read. Missing or not positive
             means the configured default; larger values are capped.
         on_started: Called once when the report is known, before the slow work
@@ -257,8 +252,10 @@ async def draft_incident_document_from_conversation(
     Returns:
         The ``OperationResult`` of ``draft_incident_document`` for the report
         and the messages read; a permanent error with ``NO_DOCUMENT`` when the
-        conversation is no incident or its incident has no report; any other
-        incident lookup failure as classified.
+        conversation is no incident or its incident has no report, or with
+        ``SECURITY_INCIDENT_AI_OFF`` for a security incident when the organisation
+        switched AI off for them (nothing is read); any other incident lookup
+        failure as classified.
     """
     log = logger.bind(operation="draft_incident_document_from_conversation", conversation_id=conversation.vendor_id)
 
@@ -271,12 +268,17 @@ async def draft_incident_document_from_conversation(
             error_code=found.error_code,
             retry_after=found.retry_after,
         )
-    report = found.data.report if found.is_success and found.data is not None else None
-    if report is None:
+    incident = found.data if found.is_success else None
+    report = incident.report if incident is not None else None
+    if incident is None or report is None:
         return OperationResult.permanent_error(
             message="The conversation's incident has no report document",
             error_code=NO_DOCUMENT_CODE,
         )
+
+    refusal = await _switched_off_refusal(incidents, incident.id, user_id)
+    if refusal is not None:
+        return refusal
 
     if on_started is not None:
         on_started()
@@ -285,7 +287,7 @@ async def draft_incident_document_from_conversation(
     reader = reader or get_incident_transcript_reader()
     # The record's conversation is read, not the command's channel: the two are
     # the same today, and the record's stays right once several channels bind one incident.
-    recorded = found.data.conversation if found.data is not None else None
+    recorded = incident.conversation
     messages: Sequence[TranscriptMessage] = ()
     if recorded is not None:
         read = await reader.read_transcript(
@@ -298,6 +300,36 @@ async def draft_incident_document_from_conversation(
         messages = read.data if read.is_success and read.data is not None else ()
 
     return await draft_incident_document(report, messages)
+
+
+async def _switched_off_refusal(
+    incidents: IncidentStore, incident_id: str, user_id: str
+) -> OperationResult[DraftedDocument] | None:
+    """Return a refusal when the organisation switched AI off and this is, or may be, a security incident.
+
+    TODO(TASK-145.11): the check runs under either rule, with the responder's confirmation.
+    """
+    rule = get_incident_core_settings().security_incident_ai
+    if rule is not SecurityIncidentAI.OFF:
+        return None
+    check = await check_security_confirmation(
+        incidents, incident_id, confirmed=False, user_id=user_id, action=_SECURITY_ACTION, security_incident_ai=rule
+    )
+    if check.allowed:
+        return None
+    code = ErrorCode.SECURITY_INCIDENT_AI_OFF
+    log = logger.bind(operation="draft_incident_document_from_conversation", incident_id=incident_id, error_code=code)
+    if check.failed_read is None:
+        log.info("incident_draft_security_ai_off")
+    else:
+        log.warning(
+            "incident_draft_security_flag_unreadable",
+            status=check.failed_read.status,
+            read_error_code=check.failed_read.error_code,
+        )
+    return OperationResult.permanent_error(
+        message="AI is not used for security incidents, so no draft was created", error_code=code
+    )
 
 
 async def draft_incident_document(
@@ -453,36 +485,8 @@ def _log_timeline_shape(log: Any, filled: FilledTemplate, drafts: Sequence[Secti
 
 def _build_source(messages: Sequence[TranscriptMessage]) -> str:
     """Render the transcript the template is filled from, one timed line per message."""
-    tzname = get_incident_draft_settings().TIMEZONE
-    transcript = "\n".join(_transcript_line(message, tzname) for message in messages)
+    transcript = render_transcript(messages, time_zone=get_incident_core_settings().time_zone)
     return f"Incident channel transcript:\n{transcript}"
-
-
-def _transcript_line(message: TranscriptMessage, tzname: str) -> str:
-    """Render one transcript line, prefixed with its time when known."""
-    timestamp = _format_time(message.posted_at, tzname)
-    if timestamp:
-        return f"[{timestamp}] {message.author}: {message.text}"
-    return f"{message.author}: {message.text}"
-
-
-def _format_time(posted_at: datetime | None, tzname: str) -> str:
-    """Format a message time as ``YYYY-MM-DD HH:MM ZZZ`` in the configured zone.
-
-    Responders read the report in local time, and an incident spanning days --
-    or a daylight-saving boundary -- is ambiguous without the date and zone.
-    Falls back to UTC when the zone name is unknown, and returns an empty string
-    for a message without a time; the transcript line then simply carries no time.
-    """
-    if posted_at is None:
-        return ""
-
-    moment = posted_at.astimezone(UTC)
-    try:
-        moment = moment.astimezone(ZoneInfo(tzname))
-    except ZoneInfoNotFoundError, ValueError:
-        logger.warning("incident_draft_unknown_timezone", timezone=tzname)
-    return moment.strftime("%Y-%m-%d %H:%M %Z")
 
 
 def _resolve_draft_limit(limit: int | None, settings: IncidentDraftSettings) -> int:
@@ -684,167 +688,3 @@ def _is_list_heading(heading: str) -> bool:
     """Whether a section's content should render as a bulleted list."""
     lowered = heading.lower()
     return any(marker in lowered for marker in _LIST_HEADING_MARKERS)
-
-
-# Incident-response content prompt owned by this feature; the Slack mrkdwn
-# rules below are always appended to it, and a caller's extra guidance after both.
-_CONTENT_INSTRUCTIONS = (
-    "You are an incident-response assistant. Summarize the following chat "
-    "transcript from an incident channel so that a responder joining now can "
-    "quickly catch up. Be brief and high-signal -- aim for a summary readable "
-    "in under 30 seconds. Cover, each in at most 1-2 short sentences: what is "
-    "happening, current status, and key actions taken. End with next steps as "
-    "short bullets. Prefer fewer, denser bullets over long chronological logs. "
-    "Do not invent details that are not in the transcript.\n\n"
-    "The current time is given above the transcript, and each transcript line "
-    "that has a time begins with it in square brackets. An incident can span "
-    "days or weeks. Later messages supersede earlier ones: describe the current "
-    "status from the most recent messages only, and say when that state was "
-    "last confirmed, for example as of Sep 25. A measure, fix or plan that a "
-    "later message shows was lifted, completed, changed or overtaken is written "
-    "in the past tense under actions taken, never as current status or a next "
-    "step. Words such as today, tomorrow or being tested are relative to the "
-    "time of the message that says them. If the channel has been quiet for a long time "
-    "before the current time, say when the last activity was. Name any open "
-    "question in the transcript that no later message answers."
-)
-
-# Slack renders its own "mrkdwn", not standard/GitHub Markdown: headers (``#``)
-# and ``**bold**`` show up as literal text. Steer the model toward Slack-safe
-# formatting so the ephemeral summary renders correctly.
-_SUMMARY_FORMAT_INSTRUCTIONS = (
-    "Format the summary using Slack mrkdwn, NOT standard Markdown. "
-    "Rules: use *single asterisks* for bold (never **double**); use _underscores_ "
-    "for italics; do NOT use Markdown headings (#, ##, ###) -- make section titles "
-    "a bold line instead (e.g. *Current status*); start bullet lines with '• '; "
-    "separate sections with a blank line. Keep links as plain URLs."
-)
-
-
-async def summarize_incident_conversation(
-    conversation: ConversationReference,
-    *,
-    since: timedelta | None = None,
-    limit: int | None = None,
-    instructions: str | None = None,
-    reader: IncidentTranscriptReader | None = None,
-) -> OperationResult[str]:
-    """Summarize what has been said in an incident conversation.
-
-    Args:
-        conversation: The incident conversation to summarize.
-        since: How far back to read. When omitted the summary covers the whole
-            incident, from the conversation's start, falling back to the
-            configured default window when the start is unknown.
-        limit: Maximum number of messages to read. Missing or not positive
-            means the configured default; larger values are capped.
-        instructions: Optional extra guidance passed on to
-            ``summarize_transcript``.
-        reader: Optional ``IncidentTranscriptReader``; defaults to the incident
-            core's process singleton. Injected in tests.
-
-    Returns:
-        The ``OperationResult`` of ``summarize_transcript`` for the messages
-        read, including its ``EMPTY_HISTORY`` error when nothing was read or
-        the read failed.
-    """
-    settings = get_incident_summary_settings()
-    reader = reader or get_incident_transcript_reader()
-
-    start = await _resolve_summary_window_start(reader, conversation, since, settings)
-    read = await reader.read_transcript(
-        conversation,
-        since=start,
-        limit=_resolve_summary_limit(limit, settings),
-        exclude_own_and_system_messages=True,
-    )
-    # A failed read summarizes nothing, which is today's empty-history reply.
-    messages = read.data if read.is_success and read.data is not None else ()
-
-    return await summarize_transcript(messages, instructions=instructions)
-
-
-async def summarize_transcript(
-    messages: Sequence[TranscriptMessage],
-    *,
-    instructions: str | None = None,
-    summarizer: AIWriter | None = None,
-) -> OperationResult[str]:
-    """Summarize a chronological sequence of channel messages.
-
-    Args:
-        messages: Chronologically ordered messages to summarize.
-        instructions: Optional extra guidance appended after this feature's
-            incident-content prompt and its Slack mrkdwn formatting rules
-            before being sent to the ``AIWriter``.
-        summarizer: Optional ``AIWriter``; defaults to the capability's process
-            writer. Injected in tests.
-
-    Returns:
-        ``OperationResult`` carrying the summary text on success, a permanent
-        error with ``EMPTY_HISTORY`` when there is nothing to summarize, or the
-        summarizer's classified error otherwise.
-    """
-    log = logger.bind(operation="summarize_transcript", message_count=len(messages))
-
-    if not messages:
-        log.info("incident_summary_empty_history")
-        return OperationResult.permanent_error(
-            message="No channel history to summarize",
-            error_code=EMPTY_HISTORY_CODE,
-        )
-
-    settings = get_incident_summary_settings()
-    transcript = _build_summary_payload(messages, settings.TIMEZONE)
-    summarizer = summarizer or get_ai_writer()
-    full_instructions = f"{_CONTENT_INSTRUCTIONS}\n\n{_SUMMARY_FORMAT_INSTRUCTIONS}"
-    if instructions:
-        full_instructions = f"{full_instructions}\n\n{instructions}"
-    result = await summarizer.write(transcript, instructions=full_instructions, max_output_tokens=settings.MAX_OUTPUT_TOKENS)
-
-    if result.is_success:
-        log.info("incident_summary_generated")
-    else:
-        log.warning(
-            "incident_summary_failed",
-            status=result.status,
-            error=result.message,
-        )
-    return result
-
-
-def _build_summary_payload(messages: Sequence[TranscriptMessage], tzname: str) -> str:
-    """Render the current time, then the messages as time-stamped lines in the given order.
-
-    The current time and the per-line times let the model tell what is current
-    from what a later message superseded.
-    """
-    transcript = "\n".join(_transcript_line(message, tzname) for message in messages)
-    return f"Current time: {_format_time(_now(), tzname)}\n\nIncident channel transcript:\n{transcript}"
-
-
-def _resolve_summary_limit(limit: int | None, settings: IncidentSummarySettings) -> int:
-    """Turn the requested limit into a safe, capped message count."""
-    if limit is None or limit <= 0:
-        return settings.DEFAULT_HISTORY_LIMIT
-    return min(limit, settings.MAX_HISTORY_LIMIT)
-
-
-async def _resolve_summary_window_start(
-    reader: IncidentTranscriptReader,
-    conversation: ConversationReference,
-    since: timedelta | None,
-    settings: IncidentSummarySettings,
-) -> datetime:
-    """Return the start of the window to summarize.
-
-    An explicit ``since`` is measured from now. Without one the window starts
-    when the conversation did, and falls back to the configured default window
-    when the reader cannot say or the lookup fails.
-    """
-    if since is not None:
-        return _now() - since
-    started = await reader.conversation_started_at(conversation)
-    if started.is_success and started.data is not None:
-        return started.data
-    return _now() - timedelta(hours=settings.DEFAULT_SINCE_HOURS)

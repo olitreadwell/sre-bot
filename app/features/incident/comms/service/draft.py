@@ -41,6 +41,7 @@ import structlog
 from capabilities.ai_writing.api import AIWriter, get_ai_writer
 from contracts.operations import OperationResult
 from contracts.operations.codes import ErrorCode
+from features.incident.common.settings import get_incident_core_settings
 from features.incident.comms.domain import (
     DraftedFields,
     NoNewInformationWording,
@@ -53,7 +54,6 @@ from features.incident.comms.service.prompt import (
     INSTRUCTIONS,
     build_redraft_input,
     build_redraft_instructions,
-    build_transcript,
     normalize_instructions,
     parse_drafted_fields,
 )
@@ -69,13 +69,16 @@ from features.incident.core.api import (
     StatusUpdateStore,
     StatusUpdateText,
     TranscriptMessage,
+    check_security_confirmation,
     find_incident_for_conversation,
     get_incident_transcript_reader,
+    render_transcript,
 )
 
 logger = structlog.get_logger()
 
 DRAFT_UNPARSEABLE_CODE = "DRAFT_UNPARSEABLE"
+_SECURITY_ACTION = "status_update_draft"
 
 
 async def start_status_update_draft(
@@ -268,7 +271,8 @@ async def generate_status_update_draft(
         wording: The no-new-information wording of a carried-forward update.
         instructions: The responder's guidance, trimmed and capped; may be blank.
         security_confirmed: The responder confirmed sending a security
-            incident to the model; the flag is then not read.
+            incident to the model; the flag is then not read, unless the
+            organisation switched AI off, which no confirmation answers.
         on_started: Called once just before the model call.
         reader: Reads the conversation; core's by default.
         store: Holds the incident's status updates.
@@ -283,7 +287,8 @@ async def generate_status_update_draft(
         no approved update, no person's message and no instructions,
         ``STATUS_UPDATE_CONFLICT`` when the latest record is not the draft at
         ``sequence`` or another writer took the next sequence,
-        ``SECURITY_CONFIRMATION_REQUIRED``, or ``DRAFT_UNPARSEABLE``. Every
+        ``SECURITY_CONFIRMATION_REQUIRED``, ``SECURITY_INCIDENT_AI_OFF`` (final), or
+        ``DRAFT_UNPARSEABLE``. Every
         failure leaves the previous draft as the latest.
     """
     settings = get_incident_status_update_settings()
@@ -348,7 +353,7 @@ async def generate_status_update_draft(
             store, record(carried, StatusUpdateOrigin.CARRIED_FORWARD, ()), StatusUpdateOutcomeKind.CARRIED_FORWARD, log
         )
 
-    refusal = await _security_gate(incidents, incident_id, security_confirmed, log)
+    refusal = await _security_gate(incidents, incident_id, security_confirmed, author, log)
     if refusal is not None:
         return refusal
 
@@ -356,7 +361,7 @@ async def generate_status_update_draft(
         on_started()
     generated = await _generate_fields(
         ai_writer or _default_ai_writer(),
-        build_redraft_input(current, build_transcript(messages)),
+        build_redraft_input(current, render_transcript(messages)),
         build_redraft_instructions(guidance) if guidance else INSTRUCTIONS,
         settings,
         log,
@@ -410,32 +415,44 @@ async def _security_gate(
     incidents: IncidentStore,
     incident_id: str,
     security_confirmed: bool,
+    author: str,
     log: structlog.stdlib.BoundLogger,
 ) -> OperationResult[StatusUpdateDraftOutcome] | None:
-    """Return a refusal unless drafting for this incident may reach the model.
+    """Return a refusal unless the core security check lets drafting for this incident reach the model.
 
-    Confirmation is explicit consent, so the flag is not read when given. A
-    security incident or an unreadable flag refuses with one code; the
-    underlying read error is logged, never returned. A legacy incident stored
-    without the flag reads as not a security incident.
+    A security incident or an unreadable flag refuses with one code, another when the
+    organisation switched AI off; the underlying read error is logged, never returned.
     """
-    if security_confirmed:
+    check = await check_security_confirmation(
+        incidents,
+        incident_id,
+        confirmed=security_confirmed,
+        user_id=author,
+        action=_SECURITY_ACTION,
+        security_incident_ai=get_incident_core_settings().security_incident_ai,
+    )
+    if check.allowed:
         return None
-    flag = await incidents.read_security_flag(incident_id)
-    if flag.is_success and flag.data is False:
-        return None
-    if flag.is_success:
-        log.info("incident_status_update_security_confirmation_required", error_code=ErrorCode.SECURITY_CONFIRMATION_REQUIRED)
+    code = ErrorCode.SECURITY_INCIDENT_AI_OFF if check.switched_off else ErrorCode.SECURITY_CONFIRMATION_REQUIRED
+    if check.failed_read is None:
+        log.info(
+            "incident_status_update_security_ai_off"
+            if check.switched_off
+            else "incident_status_update_security_confirmation_required",
+            error_code=code,
+        )
         message = "Drafting this status update needs the responder's security confirmation"
     else:
         log.warning(
             "incident_status_update_security_flag_unreadable",
-            status=flag.status,
-            read_error_code=flag.error_code,
-            error_code=ErrorCode.SECURITY_CONFIRMATION_REQUIRED,
+            status=check.failed_read.status,
+            read_error_code=check.failed_read.error_code,
+            error_code=code,
         )
         message = "The incident's security flag could not be read, so drafting needs the responder's confirmation"
-    return OperationResult.permanent_error(message=message, error_code=ErrorCode.SECURITY_CONFIRMATION_REQUIRED)
+    if check.switched_off:
+        message = "AI is not used for security incidents, so this status update was not drafted"
+    return OperationResult.permanent_error(message=message, error_code=code)
 
 
 async def _read_window(

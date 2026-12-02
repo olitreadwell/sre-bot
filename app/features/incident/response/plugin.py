@@ -1,4 +1,4 @@
-"""The incident.response plugin: its requirements, the new-incident policy check, its Slack commands and listeners, and the incident legacy upgrade job.
+"""The incident.response plugin: its requirements, the new-incident policy check, its Slack commands and listeners, the daily stale nudge and the incident legacy upgrade job.
 
 The entry point names this module, not the package, because the host
 configuration phase and the legacy modules read ``response/settings.py`` before
@@ -23,6 +23,7 @@ from contracts.workplace import ConfiguredSystems
 from features.incident.common.settings import get_incident_core_settings
 from features.incident.core.api import resolve_new_incident_system
 from features.incident.response.entrypoints import slack
+from features.incident.response.entrypoints.slack_nudge import run_stale_nudge
 from features.incident.response.legacy_upgrade_job import run_legacy_upgrade
 from features.incident.response.service.alert_triage import AlertTriageConsumer
 from features.incident.response.settings import UpgradeMode, get_incident_response_settings
@@ -30,6 +31,7 @@ from features.incident.response.settings import UpgradeMode, get_incident_respon
 logger = structlog.get_logger()
 
 UPGRADE_JOB_NAME = "incident_legacy_upgrade"
+STALE_NUDGE_JOB_NAME = "notify_stale_incident_channels"
 
 
 @hookimpl
@@ -59,7 +61,7 @@ def startup_warmup(logger: structlog.stdlib.BoundLogger, systems: ConfiguredSyst
 
 @hookimpl
 def register_slack_commands(registrar: SlackCommandRegistrar) -> None:
-    """Register the incident commands under ``/sre incident`` and ``/incident`` with the declare form, alert buttons and reaction listeners.
+    """Register the incident commands under ``/sre incident``, ``summarize`` included, and ``/incident`` with the declare form, alert buttons and reaction listeners.
 
     Args:
         registrar: Slack command registrar.
@@ -77,7 +79,8 @@ def register_webhook_consumers() -> tuple[EventConsumer, ...]:
 def register_i18n_resources(registry: I18nResourceRegistrar) -> None:
     """Register the incident response translation resource location.
 
-    The ``locales`` directory holds the ``incident_response`` catalogue.
+    The ``locales`` directory holds the ``incident_response`` and ``incident_summary``
+    catalogues; the loader reads every ``<domain>.<locale>.yml`` file under it.
 
     Args:
         registry: Registrar for translation resource specifications.
@@ -95,17 +98,28 @@ def register_i18n_resources(registry: I18nResourceRegistrar) -> None:
 
 @hookimpl
 def register_background_jobs(registry: BackgroundJobRegistry) -> None:
-    """Register the incident legacy upgrade as a leased interval job unless its mode is off.
+    """Register the stale nudge as a leased daily job, and the legacy upgrade as a leased interval job unless its mode is off.
 
     Args:
         registry: Scheduler-agnostic registry; its scope opener serves each run.
     """
     settings = get_incident_response_settings()
+    scopes = registry.service_scopes
+
+    def notify_stale_incident_channels() -> None:
+        run_stale_nudge(scopes, stale_after_days=settings.stale_after_days)
+
+    registry.register_daily(
+        job_name=STALE_NUDGE_JOB_NAME,
+        schedule=settings.stale_nudge_schedule,
+        job=notify_stale_incident_channels,
+        lease_ttl=timedelta(seconds=settings.stale_nudge_lease_ttl_seconds),
+    )
+
     if settings.upgrade_mode is UpgradeMode.OFF:
         logger.debug("incident_legacy_upgrade_not_registered", reason="upgrade_mode_off")
         return
 
-    scopes = registry.service_scopes
     apply = settings.upgrade_mode is UpgradeMode.APPLY
 
     def incident_legacy_upgrade() -> None:

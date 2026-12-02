@@ -5,6 +5,9 @@ points name one place to substitute them (decisions/testing.md, provider
 substitution) and never import adapters.
 """
 
+from datetime import timedelta
+
+from capabilities.ai_writing.api import AIWriter, get_ai_writer
 from capabilities.oncall.api import OnCallLookup, get_oncall_lookup
 from contracts.coordination import ConditionalWriteStore
 from contracts.languages import LanguagePolicy
@@ -32,10 +35,12 @@ from features.incident.core.api import (
 )
 from features.incident.response.adapters.alert_acknowledgements import RecordStoreAlertAcknowledgements
 from features.incident.response.adapters.claims import ThreadedClaims
-from features.incident.response.adapters.sentinel import SentinelArchiveEventSink, SentinelDeclareEventSink
-from features.incident.response.interfaces import AlertAcknowledgements, ArchiveEventSink, Claims, DeclareEventSink
+from features.incident.response.adapters.sentinel import SentinelArchiveEventSink, SentinelResponseEventSink
+from features.incident.response.interfaces import AlertAcknowledgements, ArchiveEventSink, Claims, ResponseEventSink
 from features.incident.response.service.capture import CapturePorts
 from features.incident.response.service.declare import ChatSurface, DeclarePolicy, DeclarePorts
+from features.incident.response.service.nudge import NudgePorts
+from features.incident.response.service.summary import SummaryPolicy
 from features.incident.response.settings import get_incident_response_settings
 
 
@@ -89,6 +94,24 @@ def oncall_lookup() -> OnCallLookup:
     return get_oncall_lookup()
 
 
+def ai_writer() -> AIWriter:
+    """Return the AI writing capability's process writer."""
+    return get_ai_writer()
+
+
+def summary_policy() -> SummaryPolicy:
+    """Return the summary's history bounds, zone, completion budget and AI rule, read now."""
+    settings = get_incident_response_settings()
+    return SummaryPolicy(
+        history_limit=settings.summary_history_limit,
+        max_history_limit=settings.summary_max_history_limit,
+        default_since=timedelta(hours=settings.summary_default_since_hours),
+        time_zone=get_incident_core_settings().time_zone,
+        max_output_tokens=settings.summary_max_output_tokens,
+        security_incident_ai=get_incident_core_settings().security_incident_ai,
+    )
+
+
 def claims(store: ConditionalWriteStore) -> Claims:
     """Return claims over the scope's conditional-write store, failing closed."""
     return ThreadedClaims(store)
@@ -103,6 +126,17 @@ def capture_ports(records: RecordStore, claims_store: ConditionalWriteStore, sys
         reports=incident_report(),
         transcripts=incident_transcript_reader(),
         claims=claims(claims_store),
+    )
+
+
+def nudge_ports(records: RecordStore, claims_store: ConditionalWriteStore, systems: ConfiguredSystems) -> NudgePorts:
+    """Return the ports one stale nudge run goes through, built over the scope's stores."""
+    return NudgePorts(
+        incidents=build_incident_store(records, systems, get_incident_core_settings()),
+        conversations=incident_conversation(),
+        transcripts=incident_transcript_reader(),
+        claims=claims(claims_store),
+        events=response_event_sink(),
     )
 
 
@@ -121,9 +155,9 @@ def alert_acknowledgements(records: RecordStore) -> AlertAcknowledgements:
     return RecordStoreAlertAcknowledgements(records)
 
 
-def declare_event_sink() -> DeclareEventSink:
-    """Return the sink the declare's events are sent to (TODO(TASK-122): the audit capability's sink)."""
-    return SentinelDeclareEventSink()
+def response_event_sink() -> ResponseEventSink:
+    """Return the sink the declare's and the stale notice's events are sent to (TODO(TASK-122): the audit capability's sink)."""
+    return SentinelResponseEventSink()
 
 
 def declare_ports(

@@ -246,6 +246,12 @@ dev_conversation_names = false
 # severity changed, in display order; unset is always offered. A stored level outside the list
 # stays valid and is shown.
 offered_severities = [0, 1, 2, 3, 4]
+# The IANA time zone incident times are rendered in (a summary's transcript and current time).
+time_zone = "America/Toronto"
+# Whether the content of a security incident (or of one whose flag cannot be read) may reach the AI
+# model: "confirm", each request on the responder's confirmation, or "off", never. "off" also refuses
+# the report draft, which asks for no confirmation under "confirm".
+security_incident_ai = "confirm"
 folder_id = ""
 report_template_id = ""
 list_sheet_id = ""
@@ -265,6 +271,17 @@ handbook_id = ""
 # Non-public: the report placement (Drive folder) whose incidents invite the Notify management
 # group, set from the environment as INCIDENT_RESPONSE__NOTIFY_MANAGEMENT_PLACEMENT_ID.
 notify_management_placement_id = ""
+# The daily stale nudge: the UTC time it runs, how many days without a person's post make an
+# open incident stale, and the lease one run holds (sized to its longest run).
+stale_nudge_schedule = "16:00"
+stale_after_days = 14
+stale_nudge_lease_ttl_seconds = 1800
+# /sre incident summarize: messages read by default and at most, hours read back when the
+# conversation's start is unknown, and the completion budget of one summary.
+summary_history_limit = 750
+summary_max_history_limit = 1000
+summary_default_since_hours = 24
+summary_max_output_tokens = 3000
 # The incident legacy upgrade job (features/incident/README.md, run procedure): off registers
 # nothing; an environment sets dry_run, then apply, in its own file. The lease is sized to the
 # longest run (one whole-table read, one guarded write per item) and stays under the interval.
@@ -275,6 +292,24 @@ upgrade_lease_ttl_seconds = 900
 [incident_postmortem]
 # Non-public: set from the environment as INCIDENT_POSTMORTEM__CALENDAR_ID.
 calendar_id = ""
+# The retro meeting search. The window is local time in [incident_core] time_zone
+# on each date, so it follows daylight saving time; weekdays are ISO (1 Monday to 7
+# Sunday); holidays are the observed federal holidays of every year the search spans.
+window_start = "13:00"
+window_end = "15:00"
+weekdays = [1, 2, 3, 4, 5]
+duration_minutes = 30
+slot_step_minutes = 30
+# Days the search covers (1-120), and the "start after N days" input's default and maximum.
+search_days = 60
+default_start_offset_days = 1
+max_start_offset_days = 60
+# Share of optional attendees that must be free at the chosen time (0-100): 0 never lets
+# them block, 100 needs every optional attendee counted. Required attendees are never busy.
+optional_quorum_percent = 50
+# When the holiday list cannot be read: "proceed" searches without holidays and says so in the
+# view and the channel notice; "refuse" books nothing and says why.
+holiday_lookup_failure = "proceed"
 
 [talent]
 # Non-public: each id is set from the environment as TALENT__<KEY>.
@@ -383,3 +418,9 @@ sns_fetch_timeout_seconds = 3.0
 sns_connect_retries = 2
 sns_certificate_cache_ttl_seconds = 86400
 sns_certificate_cache_size = 32
+# The webhook instance upgrade job (capabilities/webhooks/README.md, run procedure): off registers
+# nothing; an environment switches it to dry_run, then apply, in its own file.
+upgrade_mode = "off"
+upgrade_interval_minutes = 30
+upgrade_lease_ttl_seconds = 900
+upgrade_max_items = 1000

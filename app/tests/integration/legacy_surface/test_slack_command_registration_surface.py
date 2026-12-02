@@ -9,23 +9,27 @@ different contract as long as the user-facing behaviour is unchanged.
 """
 
 from collections import Counter
+from collections.abc import Iterator
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
+from capabilities.ai_writing.adapters.in_memory import InMemoryAIWriter
 from capabilities.oncall import providers as oncall_providers
 from capabilities.oncall.adapters.in_memory import InMemoryOnCallLookup
 from capabilities.oncall.api import ROTATIONS, Account, OnCallPerson, Rotation, Schedule, ScheduleReference, Shift
 from contracts.operations import OperationResult, OperationStatus
+from features.incident.response import plugin as incident_response_plugin
+from features.incident.response import providers as incident_response_providers
 from features.incident.scribe import service as incident_scribe_service
 from features.incident.scribe.domain import DraftedDocument
-from features.incident.scribe.service import EMPTY_HISTORY_CODE
 from packages.access.sync.interactions import slack as access_sync_slack
 from packages.access.sync.interactions.ingress import EnqueuedJob
 from packages.geolocate.platforms import slack as geolocate_slack
 from packages.rant.service import format_rant
+from tests.factories.i18n import load_plugin_catalogues, reset_translation_service
 from tests.factories.incident import seed_legacy_incident
 from tests.factories.slack_bolt import FakeSlackClient
 
@@ -90,7 +94,6 @@ REGISTERED_COMMAND_TREE: dict[str, bool] = {
     "sre.dev.google": False,
     "sre.dev.incident": False,
     "sre.dev.slack": False,
-    "sre.dev.stale": False,
     "sre.geolocate": False,
     "sre.incident": False,
     "sre.incident.close": False,
@@ -176,16 +179,17 @@ def test_sre_incident_subcommand_forwards_to_incident_helper(
 def test_dev_group_acks_and_lists_its_subcommands(slack_command_harness: SlackCommandHarness) -> None:
     """/sre dev is a grouping node: it acks and answers with its subcommand help.
 
-    ``add-incident`` and ``load-incidents`` are retired with the legacy declare (named change of kind (d)).
+    ``add-incident`` and ``load-incidents`` are retired with the legacy declare, ``stale`` with the legacy
+    stale notice (named changes of kind (d)).
     """
     response = slack_command_harness.dispatch("sre", "dev")
 
     assert response.status == 200
     reply = only_response(slack_command_harness)
     assert reply["response_type"] == "ephemeral"
-    for subcommand in ("google", "incident", "slack", "stale"):
+    for subcommand in ("google", "incident", "slack"):
         assert f"/sre dev {subcommand}" in reply["text"]
-    for retired in ("add-incident", "load-incidents"):
+    for retired in ("add-incident", "load-incidents", "stale"):
         assert f"/sre dev {retired}" not in reply["text"]
 
 
@@ -425,37 +429,64 @@ def test_incident_draft_without_a_report_on_the_record_does_not_draft(
     assert drafter.calls == []
 
 
+# --- features/incident/response ----------------------------------------------
+
+
+@pytest.fixture
+def response_catalogues() -> Iterator[None]:
+    """The response catalogues, loaded as the lifespan does at startup, then an empty service again."""
+    load_plugin_catalogues(incident_response_plugin.register_i18n_resources)
+    yield
+    reset_translation_service()
+
+
+@pytest.mark.usefixtures("response_catalogues")
 def test_incident_summarize_returns_the_summary_ephemerally(
     incident_channel: SlackCommandHarness, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """/sre incident summarize summarises the channel transcript once."""
-    summarizer = AsyncRecorder(OperationResult.success(data="The deploy was rolled back."))
-    monkeypatch.setattr(incident_scribe_service, "summarize_transcript", summarizer)
+    writer = InMemoryAIWriter(respond=lambda source, instructions: "The deploy was rolled back.")
+    monkeypatch.setattr(incident_response_providers, "ai_writer", lambda: writer)
 
     response = incident_channel.dispatch("sre", "incident summarize")
 
     assert response.status == 200
-    assert len(summarizer.calls) == 1
-    (transcript,) = summarizer.calls[0]["args"]
-    assert [message.text for message in transcript] == ["Rolled back the deploy"]
+    assert len(writer.calls) == 1
+    assert writer.calls[0].source.endswith("Grace: Rolled back the deploy")
     reply = only_response(incident_channel)
     assert reply["response_type"] == "ephemeral"
     assert reply["text"].startswith("🧾 AI-generated Incident summary\n\n")
     assert "The deploy was rolled back." in reply["text"]
 
 
+@pytest.mark.usefixtures("response_catalogues")
 def test_incident_summarize_with_empty_history_says_there_is_nothing_yet(
     incident_channel: SlackCommandHarness, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The service's empty-history outcome is rendered as a notice, not an error."""
-    summarizer = AsyncRecorder(
-        OperationResult.error(OperationStatus.PERMANENT_ERROR, "no messages", error_code=EMPTY_HISTORY_CODE)
-    )
-    monkeypatch.setattr(incident_scribe_service, "summarize_transcript", summarizer)
+    """A channel without messages is answered with a notice, not an error."""
+    incident_channel.client.replies["conversations_history"] = {"ok": True, "messages": []}
+    monkeypatch.setattr(incident_response_providers, "ai_writer", InMemoryAIWriter)
 
     incident_channel.dispatch("sre", "incident summarize")
 
     assert only_response(incident_channel)["text"] == "There's nothing to summarize yet in this channel."
+
+
+@pytest.mark.usefixtures("response_catalogues")
+def test_incident_summarize_outside_an_incident_channel_is_refused_and_reads_no_history(
+    incident_channel: SlackCommandHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Another channel gets the refusal privately; Slack is asked for none of its messages and no model is called."""
+    writer = InMemoryAIWriter()
+    monkeypatch.setattr(incident_response_providers, "ai_writer", lambda: writer)
+
+    incident_channel.dispatch("sre", "incident summarize", channel_id="C0OTHER")
+
+    reply = only_response(incident_channel)
+    assert reply["response_type"] == "ephemeral"
+    assert reply["text"] == "This channel is not an incident channel, so there is nothing to summarize."
+    assert "conversations_history" not in [name for name, _ in incident_channel.client.calls]
+    assert writer.calls == []
 
 
 # --- packages/geolocate -----------------------------------------------------

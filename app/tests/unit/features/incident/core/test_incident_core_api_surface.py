@@ -78,6 +78,7 @@ def test_api_exports_exactly_the_public_names() -> None:
         "ReportReference",
         "ScheduledMeeting",
         "SectionDraft",
+        "SecurityCheck",
         "SeverityChange",
         "StatusUpdate",
         "StatusUpdateOrigin",
@@ -98,8 +99,10 @@ def test_api_exports_exactly_the_public_names() -> None:
         "build_status_update_store",
         "build_timeline_store",
         "captured_entry_id",
+        "check_security_confirmation",
         "conversation_is_writable",
         "find_incident_for_conversation",
+        "format_incident_time",
         "get_calendar_availability",
         "get_incident_conversation",
         "get_incident_list_projection",
@@ -110,6 +113,7 @@ def test_api_exports_exactly_the_public_names() -> None:
         "get_video_call",
         "incident_conversation_names",
         "read_incident_roles",
+        "render_transcript",
         "resolve_new_incident_system",
         "slack_conversation_link",
         "slack_message_posted_at",
@@ -196,6 +200,8 @@ def test_conversation_interface_is_async_on_the_reference_with_operation_results
             "set_topic",
             "create_canvas",
             "group_members",
+            "members",
+            "account_emails",
         )
     }
 
@@ -209,6 +215,8 @@ def test_conversation_interface_is_async_on_the_reference_with_operation_results
     assert find_own.parameters["name"].annotation is api.ConversationName
     assert find_own.return_annotation == OperationResult[api.ConversationReference | None]
     assert inspect.signature(methods["group_members"]).return_annotation == OperationResult[tuple[str, ...]]
+    assert inspect.signature(methods["members"]).return_annotation == OperationResult[tuple[str, ...]]
+    assert inspect.signature(methods["account_emails"]).return_annotation == OperationResult[Mapping[str, str | None]]
     assert inspect.signature(methods["post"]).parameters["blocks"].kind is inspect.Parameter.KEYWORD_ONLY
     for method in methods.values():
         signature = inspect.signature(method)

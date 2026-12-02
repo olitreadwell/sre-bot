@@ -163,13 +163,18 @@ with the instructions when given, keeps the stage floor and strict parsing,
 and stores the result as the next draft. The modal shows a generating view
 only while the model runs.
 
-Security gate: before a model call, `generate_status_update_draft` reads the
-flag with `IncidentStore.read_security_flag` and refuses a security incident,
+Security gate: before a model call, `generate_status_update_draft` asks the
+incident core security guard, `check_security_confirmation`, which refuses a security incident,
 or one whose flag cannot be read, with
-`SECURITY_CONFIRMATION_REQUIRED` unless called with `security_confirmed=True`.
+`SECURITY_CONFIRMATION_REQUIRED` unless called with `security_confirmed=True`. The guard
+logs each confirmed call (`incident_security_confirmed`: the incident, the responder and
+`status_update_draft`).
 A legacy incident stored without the flag reads as not a security incident.
 The form then comes back with a warning and a confirmation checkbox; pressing
-Draft with AI with the box checked confirms. A hand-written or saved draft and
+Draft with AI with the box checked confirms. With
+`[incident_core] security_incident_ai = "off"` the refusal is final
+(`SECURITY_INCIDENT_AI_OFF`): no checkbox, and a checked one changes nothing; a
+carry-forward, which calls no model, still works. A hand-written or saved draft and
 its approval need no confirmation. Any refusal or failure keeps the previous
 draft and re-renders the typed values with a notice.
 

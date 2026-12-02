@@ -70,6 +70,7 @@ from contracts.plugins.namespace import PLUGIN_NAMESPACE
 from contracts.workplace import WorkplaceSystem
 from features.incident.common.settings import get_incident_core_settings
 from features.incident.core.adapters.slack import SlackIncidentTranscriptReader
+from features.incident.response import providers as incident_response_providers
 from features.incident.scribe import service as incident_scribe_service
 from features.notify_key_leak.settings import get_notify_api_key_leak_settings
 from infrastructure.configuration.features.sre_ops import get_sre_ops_settings
@@ -153,14 +154,14 @@ class SlackCommandHarness:
     records: InMemoryRecordStore = field(default_factory=InMemoryRecordStore)
     responses: list[dict[str, Any]] = field(default_factory=list)
 
-    def dispatch(self, command: str, text: str = "") -> BoltResponse:
+    def dispatch(self, command: str, text: str = "", *, channel_id: str = CHANNEL_ID) -> BoltResponse:
         """Send one slash command through ``App.dispatch`` as Slack would."""
         body = urlencode(
             {
                 "command": f"/{self.command_prefix}{command}",
                 "text": text,
                 "user_id": USER_ID,
-                "channel_id": CHANNEL_ID,
+                "channel_id": channel_id,
                 "team_id": TEAM_ID,
                 "trigger_id": TRIGGER_ID,
                 "response_url": RESPONSE_URL,
@@ -212,13 +213,14 @@ def legacy_scribe_transcript_reader_seam(monkeypatch: pytest.MonkeyPatch) -> Fak
 
     Scribe resolves its reader through ``core/api.py``, not a provider, so the
     real Slack reader is built over an awaited view of the returned fake client and handed to
-    scribe's service module. Owning rebuild task: TASK-145.11, which moves the
+    scribe's service module (and to the response providers, which summarize reads through). Owning rebuild task: TASK-145.11, which moves the
     report draft into incident/postmortem and deletes scribe; this fixture is
-    deleted there (or earlier if TASK-145.9 moves summarize off it).
+    deleted there.
     """
     client = FakeSlackClient()
     reader = SlackIncidentTranscriptReader(cast(AsyncWebClient, AwaitedSlackClient(client)))
     monkeypatch.setattr(incident_scribe_service, "get_incident_transcript_reader", lambda: reader)
+    monkeypatch.setattr(incident_response_providers, "incident_transcript_reader", lambda: reader)
     return client
 
 
@@ -351,21 +353,11 @@ def legacy_handler_harness(monkeypatch: pytest.MonkeyPatch) -> Iterator[LegacyHa
 
 
 class ChannelAwareSlackClient(FakeSlackClient):
-    """``FakeSlackClient`` whose channel listing and history answers depend on the request.
-
-    ``conversations_list`` replies by the request's cursor (``None`` for the
-    first page) and ``conversations_history`` by the requested channel, which
-    is what a workspace with several channels and pages looks like to a job.
-    """
+    """``FakeSlackClient`` whose ``conversations_history`` answers by the requested channel, as a workspace does."""
 
     def __init__(self) -> None:
         super().__init__()
-        self.channel_pages: dict[str | None, dict[str, Any]] = {}
         self.history_by_channel: dict[str, dict[str, Any]] = {}
-
-    def conversations_list(self, **kwargs: Any) -> dict[str, Any]:
-        self.calls.append(("conversations_list", kwargs))
-        return self.channel_pages.get(kwargs.get("cursor"), {"ok": True, "channels": []})
 
     def conversations_history(self, **kwargs: Any) -> dict[str, Any]:
         self.calls.append(("conversations_history", kwargs))
@@ -382,7 +374,7 @@ class RoutedSlackEdges:
 
 @pytest.fixture
 def routed_slack_client(monkeypatch: pytest.MonkeyPatch) -> RoutedSlackEdges:
-    """Route every ``WebClient`` request into a ``ChannelAwareSlackClient`` and record Sentinel events.
+    """Route every ``WebClient`` and ``AsyncWebClient`` request into a ``ChannelAwareSlackClient`` and record Sentinel events.
 
     Jobs build their own outbound Web client per run, so the routing is on
     ``WebClient.api_call`` rather than on an injected client. Calls arrive by
@@ -396,11 +388,15 @@ def routed_slack_client(monkeypatch: pytest.MonkeyPatch) -> RoutedSlackEdges:
         sent = {name: value for name, value in arguments.items() if value is not None}
         return getattr(edges.client, api_method.replace(".", "_"))(**sent)
 
+    async def route_async_api_call(web_client: AsyncWebClient, api_method: str, **kwargs: Any) -> Any:
+        return route_api_call(cast(WebClient, web_client), api_method, **kwargs)
+
     def record_sentinel_event(payload: dict[str, Any]) -> bool:
         edges.sentinel_events.append(payload)
         return True
 
     monkeypatch.setattr(WebClient, "api_call", route_api_call)
+    monkeypatch.setattr(AsyncWebClient, "api_call", route_async_api_call)
     monkeypatch.setattr(sentinel_client, "send_event", record_sentinel_event)
     return edges
 
@@ -1104,8 +1100,12 @@ class WebhookRecords:
         name: str = "pinned webhook",
         invocations: int = 0,
         acknowledgements: int = 0,
+        upgraded: bool = False,
     ) -> None:
-        """Add one webhook; ``hook_type=None`` stores a record without the attribute, as older webhooks are."""
+        """Add one webhook; ``hook_type=None`` stores a record without the attribute, as older webhooks are.
+
+        ``upgraded`` adds the attributes the instance upgrade job writes beside the legacy ones.
+        """
         item: dict[str, Any] = {
             "id": {"S": webhook_id},
             "channel": {"S": channel},
@@ -1118,6 +1118,14 @@ class WebhookRecords:
         }
         if hook_type is not None:
             item["hook_type"] = {"S": hook_type}
+        if upgraded:
+            destination = {"system": {"S": "slack"}, "tenant": {"S": "T-SLACK"}, "conversation_id": {"S": channel}}
+            item |= {
+                "instance_ref": {"S": f"ref-of-{name}"},
+                "auth_tier": {"S": "legacy"},
+                "destinations": {"L": [{"M": {**destination, "triage": {"BOOL": hook_type != "info"}}}]},
+                "record_version": {"N": "1"},
+            }
         self._client.items[webhook_id] = item
 
     def invocation_count(self, webhook_id: str = WEBHOOK_ID) -> int:
