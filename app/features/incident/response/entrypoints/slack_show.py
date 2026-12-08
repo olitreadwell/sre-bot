@@ -79,6 +79,7 @@ class _Shown:
     roles: Mapping[IncidentRole, str | None]
     report_link: str | None
     call_link: str | None
+    postmortem_link: str | None = None
 
 
 @dataclass(frozen=True)
@@ -272,6 +273,7 @@ async def _submit(
         changes, shown_value = _changes(field, picked)
         changed = await update_fields(
             incidents,
+            providers.incident_list_projection(),
             providers.incident_conversation(),
             conversation,
             changes,
@@ -282,7 +284,7 @@ async def _submit(
         if not changed.is_success or changed.data is None:
             return _carry(changed)
         incident = changed.data.incident
-        lines = _channel_lines(changed.data.channel, locales)
+        lines = _fields_lines(changed.data.projection, changed.data.channel, locales)
     return OperationResult.success(_Submitted(shown=await _shown(incident), lines=tuple(lines)))
 
 
@@ -324,12 +326,20 @@ async def _find_shown(incidents: IncidentStore, conversation: ConversationRefere
     return OperationResult.success(await _shown(found.data))
 
 
-# Read the incident's roles and links; the stored url is the adapters' hint.
+# Read the incident's roles and links; the stored url is the adapters' hint. The retro
+# meeting's link is the one stored with its reference: the calendar owns the meeting's time.
 async def _shown(incident: Incident) -> _Shown:
     roles = await read_incident_roles(incident, providers.legacy_roles_reader())
     report_link = providers.incident_report().link(incident.report) if incident.report is not None else None
     call_link = providers.video_call().link(incident.video_call) if incident.video_call is not None else None
-    return _Shown(incident=incident, roles=roles, report_link=report_link, call_link=call_link)
+    meeting = incident.postmortem_meeting
+    return _Shown(
+        incident=incident,
+        roles=roles,
+        report_link=report_link,
+        call_link=call_link,
+        postmortem_link=meeting.url if meeting is not None else None,
+    )
 
 
 def _show_view(shown: _Shown, locale: str, channel_id: str) -> dict[str, Any]:
@@ -338,6 +348,7 @@ def _show_view(shown: _Shown, locale: str, channel_id: str) -> dict[str, Any]:
         shown.roles,
         report_link=shown.report_link,
         call_link=shown.call_link,
+        postmortem_link=shown.postmortem_link,
         locale=locale,
         channel_id=channel_id,
     )
@@ -365,10 +376,14 @@ def _status_lines(report: StageResult, projection: StageResult, channel: StageRe
     return [t(f"{STATUS_DOMAIN}.{key}", locale, f"{STATUS_DOMAIN}.{key}") for key in keys for locale in locales]
 
 
-def _channel_lines(channel: StageResult, locales: Sequence[str]) -> list[str]:
-    if channel.outcome is StageOutcome.DONE:
-        return []
-    return [_t(f"channel_{channel.outcome.value}", locale) for locale in locales]
+def _fields_lines(projection: StageResult, channel: StageResult, locales: Sequence[str]) -> list[str]:
+    """The field reply's lines for a list write that failed or a channel notice that was skipped or failed."""
+    keys = []
+    if projection.outcome is StageOutcome.FAILED:
+        keys.append("projection_failed")
+    if channel.outcome is not StageOutcome.DONE:
+        keys.append(f"channel_{channel.outcome.value}")
+    return [_t(key, locale) for key in keys for locale in locales]
 
 
 def _refusal(result: OperationResult[Any], locales: Sequence[str]) -> str:

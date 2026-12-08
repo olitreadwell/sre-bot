@@ -6,7 +6,7 @@ title: >-
 status: To Do
 assignee: []
 created_date: 2026-10-09 16:43
-updated_date: '2026-11-25T19:10:00Z'
+updated_date: '2026-12-07T16:36:00Z'
 labels:
   - incident
   - features
@@ -52,6 +52,7 @@ THIS SLICE
 - [ ] #9 legacy_sre_web_client_seam (tests/integration/legacy_surface/conftest.py) and app/bin/baselines/test_seams_legacy.txt line 20 are deleted once no pin reaches a legacy /sre incident subcommand (moved from TASK-145.8.5, OQ4 2026-11-16)
 - [ ] #10 The value-scoped legacy attachment aliases (archive_channel: archive, ignore, schedule_retro) are removed, and the core roles read bridge and the job's Drive roles input (TASK-145.8.5.1, TASK-145.7.12) are deleted once a production run reports nothing pending
 - [ ] #11 IncidentConversation.post takes MultilingualText only (the plain-text form TASK-193 kept during the migration is removed)
+- [ ] #12 The incident legacy upgrade job rerun (dry run, then apply) after the last legacy writer is gone is recorded in the notes, with pending 0 and unbound empty (moved from TASK-145.12.2 on 2026-12-01)
 <!-- AC:END -->
 
 ## Implementation Plan
@@ -147,6 +148,22 @@ created: 2026-11-16T16:05:00Z
 ---
 
 2026-11-16 (TASK-145.8.4 OQ4): delete the bare-status pointer in incident.response's status node (a bare valid status answers 'use /sre incident status update <status>').
+
+---
+
+created: 2026-12-01T20:31:00Z
+
+---
+
+2026-12-01 (TASK-145.12.2 program-scope assessment, proposed): the 18.L12 rerun reports are recorded here (doc-11 18.L12 already says so), replacing TASK-145.12.2 AC #2. TASK-145.12.2's retired-command pointer for /sre incident list and stale carries TODO(TASK-145.13) and leaves with the dispatcher.
+
+---
+
+created: 2026-12-07T16:36:00Z
+
+---
+
+2026-12-07 (human, TASK-145.10.4 approval): archive_channel_action and its archive_channel registration (incident_helper.py) are deleted by TASK-145.10.4.2 (M3b), not here: once M3b claims schedule_retro, no value reaches them (dead-code rule). This task still deletes the scoped aliases: incident.response.archive_attachment, incident.response.ignore_attachment and M3b's incident.postmortem schedule alias.
 
 ---
 <!-- COMMENTS:END -->

@@ -73,8 +73,8 @@ its own configuration file.
   `/sre incident create` by TASK-145.8.6. The legacy field updater created no items and was
   removed by TASK-145.8.3 (show and the update modal rebuilt in `response/`); close and the
   stale notice's archive button left the legacy `incident_status.py` in TASK-145.8.5.3, which
-  deleted it. The job runs again once these deletions and TASK-145.12.2 are deployed (Migration
-  rule 6).
+  deleted it. The job runs again once these deletions are deployed and the incident tables are
+  on-demand (TASK-205; Migration rule 6).
 - **Roles step (TASK-145.7.12).** Before any write, the job reads the report Drive properties
   `ic_id` and `ol_id` of every planned item and every item at 2 whose record holds none of the five
   roles and whose report is a Google document, one `files.get` each, through the legacy
@@ -87,7 +87,7 @@ its own configuration file.
   unauthorized read is in `roles_unread` and counted in `pending`; a failure the read does not
   classify fails the run before its first write. Each run in `dry_run` or `apply` reads Drive again
   for every roleless item, including the dropped ones.
-- **Rerun rule.** After TASK-145.12.2 deploys, run the job again (`dry_run`, then `apply`) and
+- **Rerun rule.** Once the incident tables are on-demand (TASK-205), run the job again (`dry_run`, then `apply`) and
   confirm `pending` 0 and `unbound` empty before TASK-145.13 deletes the job. Items written by a
   legacy writer after the last run have no marker and no binding.
 - **Where it runs.** `[scheduler] enabled` must be true (production sets it). The job is a
@@ -152,7 +152,7 @@ its own configuration file.
 | Reading what was said in an incident channel | Use `IncidentTranscriptReader` from `core/api.py` with the record's `conversation` | Do not read Slack history in a subdomain. |
 | Writing to an incident channel (post, purpose, bookmark, invite, archive) | `IncidentConversation` from `core/api.py`, after `conversation_is_writable` on the record's conversation | Do not call Slack's write methods in a subdomain; feature writes use the rate-limit-only write handle. |
 | Google Docs, Drive or Meet operations for an incident | `core/adapters/google_docs.py`, `core/adapters/google_meet.py` | New report work goes behind the `IncidentReport` interface, video-call work behind `VideoCall`; `create_space` takes fixes, not new operations. |
-| The incident list sheet (a row per incident, its status cell) | `core/adapters/google_sheets.py`, `core/adapters/list_rows.py` | Behind `IncidentListProjection`: write-only, rows keyed by incident id; nothing reads the sheet back. |
+| The incident list sheet (a row per incident, its status cell) | `core/adapters/google_sheets.py`, `core/adapters/list_rows.py` | Behind `IncidentListProjection`: write-only; eleven columns, A-E the legacy cells, F-J the impact start, detection, impact end, time to recovery and time to detect from the record, K the incident id rows are keyed by (rows with the id in F or with neither are found by fallbacks); on a keyed row a status change writes D and a time change in the update modal writes F-J, never each other's cells; a write to F-J also sets their number formats (date and time, elapsed hours); nothing reads the sheet back. |
 | Calendar, availability or meeting scheduling | `core/adapters/google_calendar.py`; availability rules in `postmortem/domain.py` | Incident-owned (TASK-138 superseded by TASK-169); the scheduling port in `core/` replaces the module functions (TASK-145.10.2). |
 | Declare, status, roles, archive, timeline, canvas, alert buttons, nudges | `lifecycle/` (target) | Rebuilt surface by surface in TASK-38; until then that behaviour is in legacy `modules/incident`. |
 | Retro attendees, retro meeting, retro action items | `postmortem/` | The meeting rebuild is TASK-145.10 (Stack M); action items are TASK-147. |

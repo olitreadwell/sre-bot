@@ -32,7 +32,7 @@ from features.incident.core.adapters.in_memory import (
     InMemoryLegacyRolesReader,
     InMemoryVideoCall,
 )
-from features.incident.core.api import Incident, ReportReference
+from features.incident.core.api import Incident, PostmortemMeetingReference, ReferenceKind, ReportReference
 from features.incident.response import providers
 from features.incident.response.entrypoints.slack_show import (
     handle_show_command,
@@ -51,6 +51,8 @@ from tests.factories.incident import (
     GOOGLE_TENANT,
     SLACK_TENANT,
     SwitchableRecordStore,
+    binding_on,
+    declared_incident,
     incident_on,
     incident_scopes,
     record_incident_store,
@@ -226,6 +228,26 @@ def test_show_opens_the_information_modal_from_the_record(surface: _Surface) -> 
     }
     assert set(_buttons(view).values()) == {UPDATE_ACTION_ID}
     assert json.loads(view["private_metadata"]) == {"channel_id": CHANNEL_ID, "locale": "en-US"}
+
+
+def test_show_links_the_postmortem_meeting_the_record_holds(surface: _Surface) -> None:
+    store = record_incident_store(surface.records, tenants=TENANTS)
+    asyncio.run(store.create(declared_incident("inc-2")))
+    asyncio.run(store.attach_conversation("inc-2", binding_on("C0OTHER", "inc-2")))
+    meeting = PostmortemMeetingReference(
+        system=WorkplaceSystem.GOOGLE, tenant=GOOGLE_TENANT, vendor_id="ev1", url="https://calendar.example/ev1"
+    )
+    asyncio.run(store.set_reference("inc-2", ReferenceKind.POSTMORTEM_MEETING, meeting))
+
+    surface.show(channel_id="C0OTHER")
+
+    assert "<https://calendar.example/ev1|:calendar: Retro meeting>" in _text(surface.info())
+
+
+def test_show_without_a_postmortem_meeting_shows_no_meeting_line(surface: _Surface) -> None:
+    surface.show()
+
+    assert "Retro meeting" not in _text(surface.info())
 
 
 def test_show_lists_the_five_roles_reading_the_report_when_the_record_holds_none(surface: _Surface) -> None:
@@ -445,6 +467,28 @@ def test_a_status_whose_list_write_fails_tells_the_submitter_and_still_tells_the
     surface.update("status", option="Reviewed")
 
     assert surface.private_lines() == ["Couldn't update the status in the incident list."]
+    assert len(surface.posts()) == 1
+
+
+def test_submitting_a_time_rewrites_the_list_row(surface: _Surface) -> None:
+    instant = int(datetime(2026, 10, 1, 13, 30, tzinfo=UTC).timestamp())
+
+    surface.update("end_impact_time", instant=instant)
+
+    [row] = surface.projection.rows
+    assert row[7] == "2026-10-01 13:30"
+    assert surface.private_lines() == []
+
+
+def test_a_time_whose_list_write_fails_tells_the_submitter_and_still_tells_the_channel(surface: _Surface) -> None:
+    surface.projection = InMemoryIncidentListProjection(
+        fail_with=OperationResult.permanent_error("no sheet", ErrorCode.CONFIG_NOT_CONFIGURED)
+    )
+
+    surface.update("detection_time", instant=int(datetime(2026, 10, 1, 13, 30, tzinfo=UTC).timestamp()))
+
+    assert surface.stored().detected_at == datetime(2026, 10, 1, 13, 30, tzinfo=UTC)
+    assert surface.private_lines() == ["The change was saved, but it couldn't be written to the incident list."]
     assert len(surface.posts()) == 1
 
 
