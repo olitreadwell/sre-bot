@@ -14,7 +14,8 @@ request_id_max_chars = 128
 
 [security]
 # Trusted JWT issuers: one [[security.issuers]] entry each, with issuer,
-# jwks_uri (https), algorithms (asymmetric) and audience. None by default.
+# jwks_uri (https), algorithms (asymmetric), audience and an optional
+# token_type (the JWT typ header its tokens must carry). None by default.
 issuers = []
 cors_allowed_origins = []
 cors_allowed_methods = ["GET", "POST"]
@@ -22,6 +23,14 @@ cors_allowed_headers = ["Authorization", "Content-Type", "X-Request-ID", "tracep
 # The dev bypass is for local development only: a developer opts in with
 # SECURITY__DEV_BYPASS_ENABLED and SECURITY__DEV_BYPASS_TOKEN in app/.env.
 dev_bypass_enabled = false
+
+[authorization]
+# Roles grant declared permissions to identity-provider groups and machine principals
+# (decisions/authorization.md). One [authorization.roles.<name>] table each, with
+# permissions (ids), groups ({ idp, tenant, group_id, label }) and
+# machine_principals ({ issuer, subject, label }). Groups are named by id, never by name.
+# None by default: nothing above the authenticated level is granted.
+roles = {}
 
 [languages]
 # Languages of shared and generic messages (a post to an incident channel, a notice to many readers),
@@ -147,9 +156,14 @@ model = ""
 require_startup_warmup = false
 
 [audit]
-# The record table holding audit events; the default is the table this repository's terraform
-# creates, and a deployment that names its own overrides it in its environment file.
+# The audit capability (capabilities/audit/README.md). The record table holding audit records;
+# the default is the table this repository's terraform creates, and a deployment that names its
+# own overrides it in its environment file. Records expire after retention_days; long-term
+# retention is the audit sink's (decisions/observability.md, Audit records). A caller's reason is
+# kept to reason_max_chars characters.
 table_name = "sre_bot_audit_trail"
+retention_days = 90
+reason_max_chars = 500
 
 [coordination]
 # The conditional-write store behind idempotency and leases: its table (the default is the one this
@@ -289,6 +303,13 @@ summary_max_output_tokens = 3000
 upgrade_mode = "off"
 upgrade_interval_minutes = 30
 upgrade_lease_ttl_seconds = 900
+# The incident list rebuild (decisions/workplace-systems.md rule 5): the list sheet's standing
+# reconcile, rewritten from the records each day at the schedule (UTC). Off registers nothing; an
+# environment sets dry_run, reads the incident_list_rebuild_report event, then sets apply and
+# keeps it. The lease covers one whole-table read and about six Sheets requests.
+list_rebuild_mode = "off"
+list_rebuild_schedule = "07:00"
+list_rebuild_lease_ttl_seconds = 600
 
 [incident_postmortem]
 # Non-public: set from the environment as INCIDENT_POSTMORTEM__CALENDAR_ID.
@@ -344,8 +365,14 @@ sheet_id = ""
 # never imported. An environment file overrides a key; a developer can switch
 # one on from app/.env, for example PLUGINS__PLATFORM_ACCESS='{"access.sync": true}'.
 
+[plugins.shared]
+# Capabilities consumed by two or more product areas (decisions/plugins.md): no area switch turns
+# them off. A key switches only what the capability's plugin module registers, never its api.py.
+audit = true
+
 [plugins.incident_response]
 "incident.comms" = true
+"incident.postmortem" = true
 "incident.response" = true
 "incident.scribe" = true
 oncall_sync = true

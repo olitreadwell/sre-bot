@@ -25,6 +25,11 @@ resource "aws_dynamodb_table" "webhooks_table" {
     name            = "by_instance_ref"
     projection_type = "ALL"
 
+    on_demand_throughput {
+      max_read_request_units  = var.dynamodb_max_read_request_units
+      max_write_request_units = var.dynamodb_max_write_request_units
+    }
+
     key_schema {
       attribute_name = "instance_ref"
       key_type       = "HASH"
@@ -89,6 +94,11 @@ resource "aws_dynamodb_table" "sre_bot_webhook_inbox" {
     name            = "by_due"
     projection_type = "ALL"
 
+    on_demand_throughput {
+      max_read_request_units  = var.dynamodb_max_read_request_units
+      max_write_request_units = var.dynamodb_max_write_request_units
+    }
+
     key_schema {
       attribute_name = "due"
       key_type       = "HASH"
@@ -103,6 +113,11 @@ resource "aws_dynamodb_table" "sre_bot_webhook_inbox" {
   global_secondary_index {
     name            = "by_instance"
     projection_type = "ALL"
+
+    on_demand_throughput {
+      max_read_request_units  = var.dynamodb_max_read_request_units
+      max_write_request_units = var.dynamodb_max_write_request_units
+    }
 
     key_schema {
       attribute_name = "instance_ref"
@@ -177,11 +192,21 @@ resource "aws_dynamodb_table" "sre_bot_access_requests" {
 
 # One item per incident status update: PK INCIDENT#<incident uuid>, SK UPDATE#<sequence>
 resource "aws_dynamodb_table" "sre_bot_incident_status_updates" {
-  name           = "sre_bot_incident_status_updates"
-  hash_key       = "PK"
-  range_key      = "SK"
-  read_capacity  = 2
-  write_capacity = 2
+  name                        = "sre_bot_incident_status_updates"
+  hash_key                    = "PK"
+  range_key                   = "SK"
+  billing_mode                = "PAY_PER_REQUEST"
+  deletion_protection_enabled = true
+
+  on_demand_throughput {
+    max_read_request_units  = var.dynamodb_max_read_request_units
+    max_write_request_units = var.dynamodb_max_write_request_units
+  }
+
+  point_in_time_recovery {
+    enabled                 = true
+    recovery_period_in_days = 35
+  }
 
   attribute {
     name = "PK"
@@ -195,10 +220,20 @@ resource "aws_dynamodb_table" "sre_bot_incident_status_updates" {
 }
 
 resource "aws_dynamodb_table" "incidents_table" {
-  name           = "incidents"
-  hash_key       = "id"
-  read_capacity  = 2
-  write_capacity = 2
+  name                        = "incidents"
+  hash_key                    = "id"
+  billing_mode                = "PAY_PER_REQUEST"
+  deletion_protection_enabled = true
+
+  on_demand_throughput {
+    max_read_request_units  = var.dynamodb_max_read_request_units
+    max_write_request_units = var.dynamodb_max_write_request_units
+  }
+
+  point_in_time_recovery {
+    enabled                 = true
+    recovery_period_in_days = 35
+  }
 
   attribute {
     name = "id"
@@ -221,12 +256,14 @@ resource "aws_dynamodb_table" "incidents_table" {
   }
 
   # Look up the incident of a Slack channel.
-  # Write capacity matches the table's: with projection ALL every incident write is also written here.
   global_secondary_index {
     name            = "by_channel"
     projection_type = "ALL"
-    read_capacity   = 1
-    write_capacity  = 2
+
+    on_demand_throughput {
+      max_read_request_units  = var.dynamodb_max_read_request_units
+      max_write_request_units = var.dynamodb_max_write_request_units
+    }
 
     key_schema {
       attribute_name = "channel_id"
@@ -240,8 +277,11 @@ resource "aws_dynamodb_table" "incidents_table" {
   global_secondary_index {
     name            = "open"
     projection_type = "ALL"
-    read_capacity   = 1
-    write_capacity  = 2
+
+    on_demand_throughput {
+      max_read_request_units  = var.dynamodb_max_read_request_units
+      max_write_request_units = var.dynamodb_max_write_request_units
+    }
 
     key_schema {
       attribute_name = "open_bucket"
@@ -257,11 +297,21 @@ resource "aws_dynamodb_table" "incidents_table" {
 # Incident timeline: one item per timeline entry.
 # entry_key is '<posted_at ISO-8601>#<entry_id>', so entries sort by posting time.
 resource "aws_dynamodb_table" "sre_bot_incident_timeline" {
-  name           = "sre_bot_incident_timeline"
-  hash_key       = "incident_id"
-  range_key      = "entry_key"
-  read_capacity  = 2
-  write_capacity = 2
+  name                        = "sre_bot_incident_timeline"
+  hash_key                    = "incident_id"
+  range_key                   = "entry_key"
+  billing_mode                = "PAY_PER_REQUEST"
+  deletion_protection_enabled = true
+
+  on_demand_throughput {
+    max_read_request_units  = var.dynamodb_max_read_request_units
+    max_write_request_units = var.dynamodb_max_write_request_units
+  }
+
+  point_in_time_recovery {
+    enabled                 = true
+    recovery_period_in_days = 35
+  }
 
   attribute {
     name = "incident_id"
@@ -278,11 +328,21 @@ resource "aws_dynamodb_table" "sre_bot_incident_timeline" {
 # a Backstage page later). binding_key is '<kind>#<system>#<tenant>#<vendor_id>'.
 # conversation_id is set only on chat bindings, so the by_conversation index is sparse.
 resource "aws_dynamodb_table" "sre_bot_incident_bindings" {
-  name           = "sre_bot_incident_bindings"
-  hash_key       = "incident_id"
-  range_key      = "binding_key"
-  read_capacity  = 2
-  write_capacity = 2
+  name                        = "sre_bot_incident_bindings"
+  hash_key                    = "incident_id"
+  range_key                   = "binding_key"
+  billing_mode                = "PAY_PER_REQUEST"
+  deletion_protection_enabled = true
+
+  on_demand_throughput {
+    max_read_request_units  = var.dynamodb_max_read_request_units
+    max_write_request_units = var.dynamodb_max_write_request_units
+  }
+
+  point_in_time_recovery {
+    enabled                 = true
+    recovery_period_in_days = 35
+  }
 
   attribute {
     name = "incident_id"
@@ -300,12 +360,14 @@ resource "aws_dynamodb_table" "sre_bot_incident_bindings" {
   }
 
   # Find the incident bound to a chat conversation.
-  # Write capacity matches the table's: with projection ALL every chat binding write is also written here.
   global_secondary_index {
     name            = "by_conversation"
     projection_type = "ALL"
-    read_capacity   = 1
-    write_capacity  = 2
+
+    on_demand_throughput {
+      max_read_request_units  = var.dynamodb_max_read_request_units
+      max_write_request_units = var.dynamodb_max_write_request_units
+    }
 
     key_schema {
       attribute_name = "conversation_id"

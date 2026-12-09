@@ -8,6 +8,7 @@ import structlog
 from pydantic import ValidationError
 
 from capabilities.ai_writing.settings import get_ai_writing_settings
+from capabilities.audit.settings import get_audit_settings
 from contracts.configuration import (
     ConfigurationError,
     HostInfo,
@@ -23,7 +24,6 @@ from features.incident.postmortem.settings import get_incident_postmortem_settin
 from features.incident.response.settings import get_incident_response_settings
 from features.notify_key_leak.settings import get_notify_api_key_leak_settings
 from features.talent.settings import get_talent_settings
-from infrastructure.audit.settings import get_audit_settings
 from infrastructure.configuration.features.aws_ops import get_aws_feature_settings
 from infrastructure.configuration.features.sre_ops import SreOpsSettings, get_sre_ops_settings
 from infrastructure.content.settings import get_content_settings
@@ -55,6 +55,7 @@ from server.configuration.summary import summarize
 from server.languages.settings import get_language_settings
 from server.plugins.manager import installed_plugin_names
 from server.plugins.settings import check_plugin_enablement, get_plugins_settings
+from server.security.settings import get_authorization_settings
 from server.slack.settings import SlackTransportSettings, get_slack_transport_settings
 
 
@@ -230,6 +231,7 @@ def _validate_slices(identity: IdentitySettings) -> HostConfiguration:
     get_content_settings()
     sre_ops = get_sre_ops_settings()
     get_language_settings()
+    get_authorization_settings()
     # Vendor and feature slices validate with the host slices: an invalid entry fails boot here.
     slack_transport = get_slack_transport_settings()
     validate_slack_transport(slack_transport, get_slack_settings())
