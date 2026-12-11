@@ -137,7 +137,8 @@ markers = [
     "unit: Pure unit tests with no external dependencies",
     "integration: Integration tests combining multiple components",
     "legacy: Legacy test structure maintained for transition period",
-    "smoke: Smoke tests that exercise live or sandbox external systems; excluded from default runs"
+    "smoke: Smoke tests that exercise live or sandbox external systems; excluded from default runs",
+    "generated: Property-based and API fuzz tests (Hypothesis, Schemathesis); derandomized in every run, randomized in the weekly job",
 ]
 env = [
     # Feature warmups must not depend on the developer's .env: tests that need a
@@ -229,8 +230,8 @@ dev = [
     "mypy==2.4.1",
     "pytest==9.2.0",
     "pytest-asyncio==1.5.0",
-    "pytest-env==1.8.7",
-    "coverage==7.17.5",
+    "pytest-env==1.8.8",
+    "coverage==7.18.0",
     "pytest-cov==7.1.0",
     "freezegun==1.5.5",
     "requests-mock==1.12.1",
@@ -240,6 +241,8 @@ dev = [
     "google-api-python-client-stubs>=1.40.0",
     "import-linter>=2.15",
     "tomlkit>=0.15.2",
+    "schemathesis==4.34.4",
+    "hypothesis==6.170.28",
 ]
 
 [tool.hatch.build.targets.wheel]
@@ -508,8 +511,12 @@ name = "(p) the webhooks capability core imports no Slack SDK; Slack shapes live
 # decisions/webhooks.md Checks: no slack_sdk or WebClient import and no Block Kit construction in the
 # capability core. List each core module here as it lands; adapters/ and the composition root
 # providers.py (imported only by entrypoints and jobs) are the only exceptions. Indirect imports
-# count, so no core module reaches the SDK through an adapter either.
+# count, so no core module reaches the SDK through an adapter either. The plugin module mounts an
+# entry point's router (decisions/plugins.md register_routes); each such edge is ignored by review,
+# and the plugin's own imports stay checked.
 type = "forbidden"
+ignore_imports = ["capabilities.webhooks.plugin -> capabilities.webhooks.entrypoints.http_admin"]
+unmatched_ignore_imports_alerting = "error"
 source_modules = [
     "capabilities.webhooks.api",
     "capabilities.webhooks.domain",
@@ -522,6 +529,33 @@ source_modules = [
     "capabilities.webhooks.store",
 ]
 forbidden_modules = ["slack_sdk", "slack_bolt"]
+
+[[tool.importlinter.contracts]]
+id = "capability-layers"
+name = "(r) Capabilities are independent of each other, above the audit capability"
+# decisions/plugin-architecture.md: a capability may use another only through a layer below it and
+# only through that capability's api.py (contract s). Audit is the one shared lower layer; a new
+# capability joins the top layer here by review.
+type = "layers"
+containers = ["capabilities"]
+layers = [
+    "ai_writing | oncall | webhooks",
+    "audit",
+]
+
+[[tool.importlinter.contracts]]
+id = "capability-api-only"
+name = "(s) A capability imports another capability through its api.py only"
+type = "forbidden"
+source_modules = ["capabilities.ai_writing", "capabilities.oncall", "capabilities.webhooks"]
+forbidden_modules = [
+    "capabilities.audit.adapters",
+    "capabilities.audit.domain",
+    "capabilities.audit.providers",
+    "capabilities.audit.settings",
+    "capabilities.audit.store",
+]
+allow_indirect_imports = true
 
 [[tool.importlinter.contracts]]
 id = "no-group-membership-outside-the-host"

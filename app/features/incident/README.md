@@ -18,7 +18,7 @@ Most of today's incident behaviour still lives in the legacy
 | [`comms/`](comms/) | Subdomain and plugin (entry point `incident.comms`): `/sre incident status-update` and the status-updates modal (public status updates, written by a responder with optional AI help). See [`comms/README.md`](comms/README.md). | Slack users | Stays `comms/`: grows other comms profiles and status-page publishers behind `StatusPagePublisher`. |
 | [`scribe/`](scribe/) | Subdomain and plugin (entry point `incident.scribe`): `/sre incident draft`. See [`scribe/README.md`](scribe/README.md). | Slack users | Stays `scribe/`: prompts, templates and incident-specific post-processing over the AI writing capability. |
 | [`response/`](response/) | Subdomain and plugin: `/sre incident status update` and the status engine `change_status`, and `/sre incident roles manage` with its modal and the roles engine `assign_roles` (see [`response/README.md`](response/README.md)); `settings.py` (`IncidentResponseSettings`, the `[incident_response]` slice: the declare path's Slack ids, the declared incident's `initial_status` (Open or In Progress, default Open), the handbook id and the Notify placement folder id, non-public values set from the environment, and the upgrade job's `upgrade_mode`, `upgrade_interval_minutes` and `upgrade_lease_ttl_seconds`); `plugin.py`, the entry point `incident.response` (the module, not the package, because the host configuration phase and the legacy modules read `settings.py` before plugins load): it requires the Slack and Google Workspace tenants, registers the status and roles commands and the `incident_response` catalogue, and registers the incident legacy upgrade job unless `upgrade_mode` is `off`; `legacy_upgrade_job.py`, one run of that job (one service scope, one `asyncio.Runner` for the legacy roles reads, `build_legacy_upgrade` from `core/api.py`). | Slack users; legacy `modules/incident`; the host configuration phase (`settings.py`) | The response subdomain: the rebuild of declare, status, roles and the live incident moves in (TASK-145.7, 145.8). |
-| [`postmortem/`](postmortem/) | Subdomain and plugin (entry point `incident.postmortem`, `plugin.py`): `/sre incident schedule [retro]`, its view and the stale notice's schedule button. `settings.py` (`IncidentPostmortemSettings`, the `[incident_postmortem]` slice: the retro calendar id, a non-public value set from the environment, and the meeting search policy: local window (in `[incident_core] time_zone`), weekdays, duration, step, search days, start offset default and maximum, optional quorum, holiday lookup failure `proceed` or `refuse`); `domain.py`, the pure meeting search rules (free, busy or unknown per attendee, required and optional attendees, the optional quorum, per-date local windows and the holidays of every year the search spans, with an injected `now`); `interfaces.py` (`HolidayCalendar`, `AttendeeDirectory`, `PostmortemEventSink`, `ScheduleTexts`); `service/schedule.py` (`schedule`, `prepare_schedule`, `preview`: one upcoming meeting per incident, an existing one shown, one deleted outside the bot recreated); `adapters/` (the Canada Holidays calendar, the attendee directory over the conversation's account emails, the `incident_retro_scheduled` Sentinel sink and fakes); `entrypoints/` (the schedule flow's Slack handlers, the view builders, the catalogue wording and `register_catalogue`). | Slack users | The postmortem subdomain: the retro meeting and the report move in (TASK-145.10, 145.11). |
+| [`postmortem/`](postmortem/) | Subdomain and plugin (entry point `incident.postmortem`, `plugin.py`): `/sre incident schedule [retro]`, its view and the stale notice's schedule button. `settings.py` (`IncidentPostmortemSettings`, the `[incident_postmortem]` slice: the retro calendar id, a non-public value set from the environment, and the meeting search policy: local window (in `[incident_core] time_zone`), weekdays, duration, step, search days, start offset default and maximum, optional quorum, holiday lookup failure `proceed` or `refuse`, and `meeting_change_roles`, the incident roles that may change a booked meeting); `domain.py`, the pure meeting search rules (free, busy or unknown per attendee, required and optional attendees, the optional quorum, per-date local windows and the holidays of every year the search spans, with an injected `now`); `interfaces.py` (`HolidayCalendar`, `AttendeeDirectory`, `PostmortemEventSink`, `ScheduleTexts`); `service/schedule.py` (`schedule`, `prepare_schedule`, `preview`: one upcoming meeting per incident, an existing one shown, one deleted outside the bot recreated); `service/meeting.py` (`meeting_state`, derived from the calendar: none, upcoming, ended or missing; `reschedule`, role-checked, the same event moved to the next free time or a picked one); `adapters/` (the Canada Holidays calendar, the attendee directory over the conversation's account emails, the `incident_retro_scheduled` and `incident_retro_rescheduled` Sentinel sink and fakes); `entrypoints/` (the schedule flow's Slack handlers, the view builders, the catalogue wording and `register_catalogue`). | Slack users | The postmortem subdomain: the retro meeting and the report move in (TASK-145.10, 145.11). |
 
 Units the decision record names that do not exist yet:
 
@@ -87,9 +87,12 @@ its own configuration file.
   unauthorized read is in `roles_unread` and counted in `pending`; a failure the read does not
   classify fails the run before its first write. Each run in `dry_run` or `apply` reads Drive again
   for every roleless item, including the dropped ones.
-- **Rerun rule.** Once the incident tables are on-demand (TASK-205), run the job again (`dry_run`, then `apply`) and
-  confirm `pending` 0 and `unbound` empty before TASK-145.13 deletes the job. Items written by a
-  legacy writer after the last run have no marker and no binding.
+- **Rerun rule.** Once the incident tables are on-demand (TASK-205), run the job again (`dry_run`, then `apply`
+  when the dry run plans any write) and confirm `pending` 0 and `unbound` empty before TASK-145.13
+  deletes the job. Items written by a legacy writer after the last run have no marker and no
+  binding. Production's rerun dry run on 2026-12-09 planned no write (351 scanned, all already
+  upgraded, `pending` 0, `unbound` empty, 8 `roles` drops), so the mode went back to `off` with no
+  apply (row 18.L12, recorded on TASK-145.13).
 - **Where it runs.** `[scheduler] enabled` must be true (production sets it). The job is a
   leased interval job: one replica runs it, every `upgrade_interval_minutes` (30), under a lease
   of `upgrade_lease_ttl_seconds` (900). The first run is one interval after the task starts, so
@@ -112,11 +115,11 @@ its own configuration file.
   enterprise_id`), not in code. `already_upgraded` is not 0 in production: the rebuilt writers
   upgrade each legacy item they write (upgrade on write). Read the event, read-only:
   `aws logs filter-log-events --region ca-central-1 --log-group-name /ecs/sre-bot-app --filter-pattern '"incident_legacy_upgrade_report"' --start-time $(( ($(date +%s) - 7200) * 1000 )) --query 'events[].message' --output text`.
-  The mode stays `dry_run` until the apply PR replaces it. Each run also logs one
-  `incident_legacy_field_dropped` warning per dropped field (the shared bridge's read-path
-  warning), so a run with ten or more drops sets off the warning alarm every interval; if it does,
-  a PR sets the mode to `off` and a batch run's drops move to its report only (TASK-145.7.8 OQ4;
-  the first production dry run dropped none).
+  The mode stays `dry_run` until the apply PR replaces it. A dropped optional attribute also logs one
+  `incident_legacy_field_dropped` warning (the shared bridge's read-path warning), so a run with
+  ten or more such drops sets off the warning alarm every interval; if it does, a PR sets the mode
+  to `off` (TASK-145.7.8 OQ4). A `roles` drop is in the report only and logs no warning (the
+  2026-12-09 rerun dry run reported 8 and logged none).
 - **A blocked dry run.** Any unmatched status, unreadable item or `unbound` item fails the run,
   logged at error, so the error alarm fires on every run. `unbound` lists, by id only, the open
   items without a conversation: set their `channel_id` or mark them Closed by hand in the table.

@@ -12,19 +12,40 @@ from those.
 
 Rules under test (decisions/incident-management.md, oncall.md; TASK-145.7.9 plan):
 the record is the commit point, written first under the id derived from the
-idempotency key, and never rolled back; a failed conversation leaves an open
+idempotency key, and never rolled back; right after the conversation and its binding
+come the announcement and one invite of the declarer and the configured groups, before
+the on-call lookup, the report and the video call (an ordering recorder wraps the fakes
+in one shared log); the on-call people not invited already are invited in a second call; a failed conversation leaves an open
 incident with no surface and still writes the list row; each later failure leaves
 its reference empty and the declare continues; a rerun with the same key is the
 retry: it fills only what is missing and posts nothing twice; one run per incident
 at a time; the declarer, on-call people and the configured groups are invited once
 each, a group only when its id is configured; a failing on-call source invites
-nobody and says so; the initial status comes from the policy.
+nobody and says so; the initial status comes from the policy; the caller's progress
+is told once the declarer is invited, and never when there is no conversation (a
+recording progress reads the conversation's invites at the moment it is told). In the
+later phase the on-call lookup, the report copy, the video call create and the
+channel's set-up run at the same time while the record is written one reference at a
+time: gated fakes (each waits on an ``asyncio.Event`` the other sets, bounded by a
+timeout) only finish when both calls run at once, and a test-local store refuses a
+reference write that starts while another is running, as a versioned store refuses a
+stale one. The channel's posts keep one order whichever call finishes first; an
+exception in one call is raised only once every other call finished, each created
+reference is stored, the stored report is filled and the channel's posts are made, so a
+retry, which skips what the record already names, leaves nothing undone. The run logs
+its duration and each step's duration in seconds
+(decisions/observability.md; the later phase's steps overlap), and how long after its
+start the announcement was posted, so a slow step shows in production logs.
 """
 
+import asyncio
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime
+from typing import Any
 
 import pytest
+from structlog.testing import capture_logs
 
 from capabilities.oncall.adapters.in_memory import InMemoryOnCallLookup
 from capabilities.oncall.api import OPSGENIE, Account, OnCallPerson, ScheduleReference
@@ -46,6 +67,7 @@ from features.incident.core.api import (
     ConversationReference,
     Incident,
     MessageReference,
+    ReferenceKind,
     ReportPlacement,
     ReportReference,
     VideoCallReference,
@@ -57,6 +79,7 @@ from features.incident.response.service.declare import (
     Declared,
     DeclarePolicy,
     DeclarePorts,
+    DeclareProgress,
     DeclareRequest,
     declare,
     declare_claim_key,
@@ -236,9 +259,14 @@ def _request(**changes: object) -> DeclareRequest:
 
 
 async def _declare(
-    world: World, request: DeclareRequest | None = None, *, policy: DeclarePolicy = POLICY, chat: bool = True
+    world: World,
+    request: DeclareRequest | None = None,
+    *,
+    policy: DeclarePolicy = POLICY,
+    chat: bool = True,
+    progress: DeclareProgress | None = None,
 ) -> Declared:
-    result = await declare(request or _request(), world.ports(chat=chat), POLICY if policy is None else policy, Texts())
+    result = await declare(request or _request(), world.ports(chat=chat), policy, Texts(), progress)
     assert result.is_success, result.message
     assert result.data is not None
     return result.data
@@ -334,7 +362,7 @@ async def test_a_security_incident_with_policy_help_invites_both_groups_without_
 
     declared = await _declare(world, _request(security_incident=True, policy_help=True))
 
-    assert world.conversations.invited_to(_channel(declared)) == (DECLARER, "U0ROT", "U0ONCALL", "U0SEC1", "U0POL1")
+    assert world.conversations.invited_to(_channel(declared)) == (DECLARER, "U0SEC1", "U0POL1", "U0ROT", "U0ONCALL")
 
 
 async def test_a_group_whose_id_is_not_configured_is_not_invited() -> None:
@@ -388,6 +416,168 @@ async def test_a_severity_and_a_source_alert_are_posted_and_the_alert_bookmarked
     assert declared.incident.source_alert == ALERT
 
 
+class OrderedConversation(InMemoryIncidentConversation):
+    """Logs each post's conversation and each invite's accounts to the shared log, then behaves as the fake."""
+
+    def __init__(self, log: list[tuple[str, object]], **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self._log = log
+
+    async def post(self, conversation: ConversationReference, text: Any, *args: Any, **kwargs: Any) -> Any:
+        self._log.append(("post", conversation.vendor_id))
+        return await super().post(conversation, text, *args, **kwargs)
+
+    async def invite(self, conversation: ConversationReference, account_ids: Sequence[str]) -> OperationResult[None]:
+        self._log.append(("invite", tuple(account_ids)))
+        return await super().invite(conversation, account_ids)
+
+
+class OrderedSchedules(InMemoryPlacementScheduleLookup):
+    def __init__(self, log: list[tuple[str, object]], schedules: dict[str, ScheduleReference]) -> None:
+        super().__init__(schedules)
+        self._log = log
+
+    async def schedule_for(self, placement: ReportPlacement) -> OperationResult[ScheduleReference | None]:
+        self._log.append(("schedule", placement.vendor_id))
+        return await super().schedule_for(placement)
+
+
+class OrderedReports(InMemoryIncidentReport):
+    def __init__(self, log: list[tuple[str, object]], **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self._log = log
+
+    async def create_from_template(
+        self, title: str, placement: ReportPlacement | None = None
+    ) -> OperationResult[ReportReference]:
+        self._log.append(("report", title))
+        return await super().create_from_template(title, placement)
+
+
+class OrderedVideoCalls(InMemoryVideoCall):
+    def __init__(self, log: list[tuple[str, object]]) -> None:
+        super().__init__()
+        self._log = log
+
+    async def create(self) -> OperationResult[VideoCallReference]:
+        self._log.append(("video_call", None))
+        return await super().create()
+
+
+class LoggedProgress:
+    def __init__(self, log: list[tuple[str, object]]) -> None:
+        self._log = log
+
+    async def joined(self, incident: Incident) -> None:
+        self._log.append(("joined", incident.id))
+
+
+def _ordered_world(log: list[tuple[str, object]], groups: dict[str, list[str]] = GROUPS) -> World:
+    world = _world(
+        conversations=OrderedConversation(
+            log, tenant=SLACK_TENANT, open_ids=[ANNOUNCEMENTS, "C0ALERTS"], groups=groups, accounts=ACCOUNTS
+        )
+    )
+    world.schedules = OrderedSchedules(log, {"F0PAYMENTS": SCHEDULE, "F0NOTIFY": NOTIFY_SCHEDULE})
+    world.reports = OrderedReports(log, next_ids=["D0REPORT"])
+    world.video_calls = OrderedVideoCalls(log)
+    return world
+
+
+async def test_the_announcement_and_the_declarer_and_groups_invite_come_before_the_on_call_lookup_report_and_video_call() -> None:
+    log: list[tuple[str, object]] = []
+    world = _ordered_world(log)
+
+    declared = await _declare(world, _request(security_incident=True), progress=LoggedProgress(log))
+
+    assert log[:4] == [
+        ("post", ANNOUNCEMENTS),
+        ("invite", (DECLARER, "U0SEC1")),
+        ("joined", declared.incident.id),
+        ("schedule", "F0PAYMENTS"),
+    ]
+    assert log.index(("report", "Payments down")) < log.index(("video_call", None))
+    assert ("invite", ("U0ROT", "U0ONCALL")) in log[4:]
+    assert declared.invites.outcome is StageOutcome.DONE
+
+
+async def test_an_on_call_person_invited_early_through_a_group_is_not_invited_again() -> None:
+    log: list[tuple[str, object]] = []
+    world = _ordered_world(log, groups={**GROUPS, "S0SEC": ["U0SEC1", "U0ROT"]})
+
+    declared = await _declare(world, _request(security_incident=True))
+
+    assert [entry for entry in log if entry[0] == "invite"] == [
+        ("invite", (DECLARER, "U0SEC1", "U0ROT")),
+        ("invite", ("U0ONCALL",)),
+    ]
+    assert declared.invites.outcome is StageOutcome.DONE
+
+
+class FirstInviteFails(OrderedConversation):
+    """The first invite fails transiently; later invites behave as the fake."""
+
+    async def invite(self, conversation: ConversationReference, account_ids: Sequence[str]) -> OperationResult[None]:
+        if not any(entry[0] == "invite" for entry in self._log):
+            self._log.append(("invite", tuple(account_ids)))
+            return OperationResult.transient_error("Slack invite timed out")
+        return await super().invite(conversation, account_ids)
+
+
+async def test_an_early_invite_that_failed_leaves_the_on_call_people_to_the_second_invite() -> None:
+    log: list[tuple[str, object]] = []
+    world = _ordered_world(log)
+    world.conversations = FirstInviteFails(
+        log, tenant=SLACK_TENANT, open_ids=[ANNOUNCEMENTS], groups={**GROUPS, "S0SEC": ["U0ROT"]}, accounts=ACCOUNTS
+    )
+
+    declared = await _declare(world, _request(security_incident=True), progress=LoggedProgress(log))
+
+    assert [entry for entry in log if entry[0] == "invite"] == [
+        ("invite", (DECLARER, "U0ROT")),
+        ("invite", ("U0ROT", "U0ONCALL")),
+    ]
+    assert not any(entry[0] == "joined" for entry in log)
+    assert declared.invites.outcome is StageOutcome.FAILED
+
+
+async def test_a_failed_channel_create_writes_the_record_and_posts_nothing() -> None:
+    log: list[tuple[str, object]] = []
+    world = _ordered_world(log)
+    world.conversations = NoCreate(tenant=SLACK_TENANT, open_ids=[ANNOUNCEMENTS], groups=GROUPS)
+
+    declared = await _declare(world)
+
+    assert (await world.incidents.get(declared.incident.id)).data is not None
+    announcements = ConversationReference(system=WorkplaceSystem.SLACK, tenant=SLACK_TENANT, vendor_id=ANNOUNCEMENTS)
+    assert world.conversations.posts_in(announcements) == ()
+    assert declared.invites.reason == "no_conversation"
+
+
+class RecordingProgress:
+    """Records each incident it is told about, with who its conversation had invited by then."""
+
+    def __init__(self, conversations: InMemoryIncidentConversation) -> None:
+        self._conversations = conversations
+        self.told: list[tuple[Incident, tuple[str, ...]]] = []
+
+    async def joined(self, incident: Incident) -> None:
+        invited = () if incident.conversation is None else tuple(self._conversations.invited_to(incident.conversation))
+        self.told.append((incident, invited))
+
+
+async def test_the_progress_is_told_once_with_the_conversation_after_the_declarer_is_invited() -> None:
+    world = _world()
+    progress = RecordingProgress(world.conversations)
+
+    declared = await _declare(world, progress=progress)
+
+    [(incident, invited)] = progress.told
+    assert incident.id == declared.incident.id
+    assert incident.conversation == _channel(declared)
+    assert DECLARER in invited
+
+
 class NoCreate(InMemoryIncidentConversation):
     """Every conversation create fails transiently with nothing created."""
 
@@ -431,6 +621,49 @@ async def test_a_failing_conversation_leaves_an_open_incident_with_no_surface_an
     assert declared.conversation.outcome is StageOutcome.FAILED
     assert declared.list_row.outcome is StageOutcome.DONE
     assert world.projection.rows[0][10] == declared.incident.id
+
+
+class NoInvite(InMemoryIncidentConversation):
+    """Every invite fails transiently; everything else behaves as the fake."""
+
+    async def invite(self, conversation: ConversationReference, account_ids: Sequence[str]) -> OperationResult[None]:
+        return OperationResult.transient_error("Slack invite timed out")
+
+
+async def test_the_progress_is_not_told_when_the_declarers_invite_failed() -> None:
+    world = _world(
+        conversations=NoInvite(tenant=SLACK_TENANT, open_ids=[ANNOUNCEMENTS, "C0ALERTS"], groups=GROUPS, accounts=ACCOUNTS)
+    )
+    progress = RecordingProgress(world.conversations)
+
+    declared = await _declare(world, progress=progress)
+
+    assert declared.invites.outcome is StageOutcome.FAILED
+    assert progress.told == []
+
+
+async def test_a_group_that_cannot_be_read_still_tells_the_progress_once_the_declarer_is_invited() -> None:
+    world = _world()
+    progress = RecordingProgress(world.conversations)
+
+    declared = await _declare(
+        world, _request(security_incident=True), policy=replace(POLICY, security_group_id="S0MISSING"), progress=progress
+    )
+
+    assert declared.invites.outcome is StageOutcome.FAILED
+    [(_, invited)] = progress.told
+    assert DECLARER in invited
+
+
+@pytest.mark.parametrize("chat", [True, False], ids=["channel_not_created", "no_chat_platform"])
+async def test_the_progress_is_never_told_without_a_conversation(chat: bool) -> None:
+    world = _world(conversations=NoCreate(tenant=SLACK_TENANT, open_ids=[ANNOUNCEMENTS], groups=GROUPS))
+    progress = RecordingProgress(world.conversations)
+
+    declared = await _declare(world, chat=chat, progress=progress)
+
+    assert declared.incident.conversation is None
+    assert progress.told == []
 
 
 async def test_without_a_chat_platform_the_incident_is_declared_through_the_api_alone() -> None:
@@ -484,6 +717,8 @@ async def test_a_rerun_with_the_same_key_fills_what_is_missing_and_posts_nothing
     announcements = ConversationReference(system=WorkplaceSystem.SLACK, tenant=SLACK_TENANT, vendor_id=ANNOUNCEMENTS)
     assert len(world.conversations.posts_in(announcements)) == 1
     assert len(world.projection.rows) == 1
+    assert second.invites.outcome is StageOutcome.DONE
+    assert world.conversations.invited_to(channel) == (DECLARER, "U0ROT", "U0ONCALL")
 
 
 async def test_a_declare_already_running_for_the_key_is_refused_writing_nothing() -> None:
@@ -519,3 +754,272 @@ async def test_the_conversation_is_named_for_the_declares_opening_day_in_product
 
     found = await world.conversations.find_own(ConversationName("Payments down", date(2026, 1, 2), production=True))
     assert found.data == _channel(declared)
+
+
+_STEPS = ("record", "conversation", "on_call", "report", "video_call", "messages", "invites", "list_row")
+
+
+class NoRecord(InMemoryIncidentStore):
+    """Refuses every record write, as a store that is unavailable."""
+
+    async def create(self, incident: Incident) -> OperationResult[Incident]:
+        return OperationResult.transient_error("store unavailable")
+
+
+def _event(events: Sequence[Mapping[str, object]], name: str) -> Mapping[str, object]:
+    [event] = [event for event in events if event["event"] == name]
+    return event
+
+
+async def test_the_declared_event_carries_each_steps_duration_in_seconds_and_when_it_was_announced() -> None:
+    world = _world()
+
+    with capture_logs() as events:
+        await _declare(world)
+
+    declared = _event(events, "incident_declared")
+    for step in _STEPS:
+        duration = declared[f"{step}_duration_s"]
+        assert isinstance(duration, float) and duration >= 0, step
+    announced = declared["announced_after_s"]
+    assert isinstance(announced, float)
+    assert announced >= declared["record_duration_s"]  # type: ignore[operator]
+    total = declared["duration_s"]
+    assert isinstance(total, float) and total >= announced
+
+
+async def test_without_an_announcement_channel_the_event_has_no_announcement_time() -> None:
+    world = _world()
+
+    with capture_logs() as events:
+        await _declare(world, policy=replace(POLICY, announcement_channel_id=""))
+
+    declared = _event(events, "incident_declared")
+    assert "announced_after_s" not in declared
+    assert isinstance(declared["messages_duration_s"], float)
+
+
+async def test_a_refused_record_write_logs_how_long_the_write_took() -> None:
+    world = replace(_world(), incidents=NoRecord())
+
+    with capture_logs() as events:
+        result = await declare(_request(), world.ports(), POLICY, Texts())
+
+    assert result.status is OperationStatus.TRANSIENT_ERROR
+    failed = _event(events, "incident_declare_record_failed")
+    assert isinstance(failed["record_duration_s"], float) and failed["record_duration_s"] >= 0
+
+
+GATE_TIMEOUT_S = 2.0
+
+
+class Gates:
+    """One event per call that has started; a gated fake waits for the other's, so it finishes only when both run at once."""
+
+    def __init__(self) -> None:
+        self.report = asyncio.Event()
+        self.video_call = asyncio.Event()
+
+    async def meet(self, started: asyncio.Event, other: asyncio.Event) -> None:
+        started.set()
+        await asyncio.wait_for(other.wait(), GATE_TIMEOUT_S)
+
+
+class GatedReports(InMemoryIncidentReport):
+    def __init__(self, gates: Gates, *, raises: bool = False, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self._gates = gates
+        self._raises = raises
+
+    async def create_from_template(
+        self, title: str, placement: ReportPlacement | None = None
+    ) -> OperationResult[ReportReference]:
+        await self._gates.meet(self._gates.report, self._gates.video_call)
+        if self._raises:
+            raise RuntimeError("Drive client bug")
+        return await super().create_from_template(title, placement)
+
+
+class GatedVideoCalls(InMemoryVideoCall):
+    def __init__(self, gates: Gates, *, raises: bool = False) -> None:
+        super().__init__()
+        self._gates = gates
+        self._raises = raises
+
+    async def create(self) -> OperationResult[VideoCallReference]:
+        await self._gates.meet(self._gates.video_call, self._gates.report)
+        if self._raises:
+            raise RuntimeError("Meet client bug")
+        return await super().create()
+
+
+class OneWriteAtATime(InMemoryIncidentStore):
+    """Refuses a reference write that starts while another is running, as a versioned store refuses a stale write."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._writing = 0
+
+    async def set_reference(self, incident_id: str, kind: ReferenceKind, reference: Any) -> OperationResult[Incident]:
+        self._writing += 1
+        try:
+            await asyncio.sleep(0)
+            if self._writing > 1:
+                return OperationResult.error(
+                    status=OperationStatus.PERMANENT_ERROR,
+                    message="stale version",
+                    error_code=ErrorCode.INCIDENT_RECORD_CONFLICT,
+                )
+            return await super().set_reference(incident_id, kind, reference)
+        finally:
+            self._writing -= 1
+
+
+def _gated_world(gates: Gates, *, report_raises: bool = False, video_call_raises: bool = False) -> World:
+    world = replace(_world(), incidents=OneWriteAtATime())
+    world.reports = GatedReports(gates, raises=report_raises, next_ids=["D0REPORT"])
+    world.video_calls = GatedVideoCalls(gates, raises=video_call_raises)
+    return world
+
+
+async def test_the_report_copy_and_the_video_call_create_run_at_once_and_both_references_are_stored() -> None:
+    world = _gated_world(Gates())
+
+    declared = await _declare(world)
+
+    stored = (await world.incidents.get(declared.incident.id)).data
+    assert stored is not None
+    assert stored.report is not None and stored.report.vendor_id == "D0REPORT"
+    assert stored.video_call is not None and stored.video_call.vendor_id == "spaces/call-1"
+    assert declared.report.outcome is StageOutcome.DONE
+    assert declared.video_call.outcome is StageOutcome.DONE
+    assert world.reports.placeholders_of(stored.report)["{{on-call}}"] == "2"
+
+
+class SlowReports(InMemoryIncidentReport):
+    """Gives way to every other call several times before copying, so the report is the last call to finish."""
+
+    async def create_from_template(
+        self, title: str, placement: ReportPlacement | None = None
+    ) -> OperationResult[ReportReference]:
+        for _ in range(10):
+            await asyncio.sleep(0)
+        return await super().create_from_template(title, placement)
+
+
+async def test_the_channels_posts_keep_their_order_whichever_call_finishes_first() -> None:
+    world = _world(oncall=InMemoryOnCallLookup())
+    world.reports = SlowReports(next_ids=["D0REPORT"])
+
+    declared = await _declare(world, _request(severity=Severity.SEV2, source_alert=ALERT))
+
+    assert world.conversations.posts_in(_channel(declared)) == (
+        "report D0REPORT",
+        "meet https://meet.google.com/call-1",
+        "severity SEV2",
+        f"alert {ALERT.message_id}",
+        "nobody on call invited",
+        "next steps",
+    )
+    assert world.conversations.bookmarks_of(_channel(declared)) == (
+        ("Report", "https://docs.google.com/document/d/D0REPORT/edit"),
+        ("Meet", "https://meet.google.com/call-1"),
+        ("Alert", ALERT.url),
+    )
+
+
+class NoReport(InMemoryIncidentReport):
+    async def create_from_template(
+        self, title: str, placement: ReportPlacement | None = None
+    ) -> OperationResult[ReportReference]:
+        return OperationResult.transient_error("Drive down")
+
+
+async def test_a_failed_report_copy_still_stores_the_video_call() -> None:
+    world = _world()
+    world.reports = NoReport()
+
+    declared = await _declare(world)
+
+    assert declared.report.outcome is StageOutcome.FAILED
+    assert declared.incident.report is None
+    assert declared.video_call.outcome is StageOutcome.DONE
+    stored = (await world.incidents.get(declared.incident.id)).data
+    assert stored is not None and stored.video_call is not None
+    assert world.conversations.posts_in(_channel(declared)) == ("meet https://meet.google.com/call-1", "next steps")
+
+
+@pytest.mark.parametrize(
+    ("report_raises", "video_call_raises"),
+    [pytest.param(True, False, id="report_copy_raises"), pytest.param(False, True, id="video_call_create_raises")],
+)
+async def test_an_exception_in_one_call_is_raised_once_the_other_finished_and_its_reference_is_stored(
+    report_raises: bool, video_call_raises: bool
+) -> None:
+    world = _gated_world(Gates(), report_raises=report_raises, video_call_raises=video_call_raises)
+
+    with pytest.raises(RuntimeError):
+        await declare(_request(), world.ports(), POLICY, Texts())
+
+    stored = (await world.incidents.get(incident_id_for(KEY))).data
+    assert stored is not None
+    assert (stored.report is None) is report_raises
+    assert (stored.video_call is None) is video_call_raises
+    held = await world.claims.claim(declare_claim_key(incident_id_for(KEY)))
+    assert held.claim_token is not None
+
+
+class RaisingOnCall(InMemoryOnCallLookup):
+    """An on-call source whose client raises, as an unexpected bug would."""
+
+    async def on_call_now(
+        self, reference: ScheduleReference, *, rotation: str | None = None
+    ) -> OperationResult[tuple[OnCallPerson, ...]]:
+        raise RuntimeError("on-call client bug")
+
+
+async def test_a_raising_video_call_still_fills_the_stored_report_and_makes_the_posts_before_raising() -> None:
+    world = _gated_world(Gates(), video_call_raises=True)
+
+    with pytest.raises(RuntimeError, match="Meet client bug"):
+        await declare(_request(), world.ports(), POLICY, Texts())
+
+    stored = (await world.incidents.get(incident_id_for(KEY))).data
+    assert stored is not None and stored.report is not None and stored.conversation is not None
+    assert world.reports.placeholders_of(stored.report)["{{on-call}}"] == "2"
+    assert world.conversations.posts_in(stored.conversation) == ("report D0REPORT", "next steps")
+    assert world.conversations.bookmarks_of(stored.conversation) == (
+        ("Report", "https://docs.google.com/document/d/D0REPORT/edit"),
+    )
+
+
+async def test_a_raising_on_call_lookup_still_fills_the_report_and_posts_that_nobody_was_invited_before_raising() -> None:
+    world = _world(oncall=RaisingOnCall())
+
+    with pytest.raises(RuntimeError, match="on-call client bug"):
+        await declare(_request(), world.ports(), POLICY, Texts())
+
+    stored = (await world.incidents.get(incident_id_for(KEY))).data
+    assert stored is not None and stored.report is not None and stored.conversation is not None
+    assert world.reports.placeholders_of(stored.report)["{{on-call}}"] == "0"
+    assert world.conversations.posts_in(stored.conversation) == (
+        "report D0REPORT",
+        "meet https://meet.google.com/call-1",
+        "nobody on call invited",
+        "next steps",
+    )
+
+
+async def test_a_retry_after_a_raise_leaves_the_report_filled_and_posts_nothing_twice() -> None:
+    world = _gated_world(Gates(), video_call_raises=True)
+    with pytest.raises(RuntimeError):
+        await declare(_request(), world.ports(), POLICY, Texts())
+    world.video_calls = InMemoryVideoCall()
+
+    retried = await _declare(world)
+
+    stored = (await world.incidents.get(retried.incident.id)).data
+    assert stored is not None and stored.report is not None and stored.video_call is not None
+    assert world.reports.placeholders_of(stored.report)["{{on-call}}"] == "2"
+    assert world.conversations.posts_in(_channel(retried)).count("report D0REPORT") == 1
+    assert "meet https://meet.google.com/call-1" in world.conversations.posts_in(_channel(retried))

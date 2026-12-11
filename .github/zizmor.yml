@@ -1,0 +1,33 @@
+# zizmor configuration: https://docs.zizmor.sh/configuration/
+#
+# Ignores, by reason:
+# - Synced files (labels.yml, backstage-catalog-helper.yml, export_github_data.yml) are
+#   written by the site-reliability-engineering repository's file sync; a local edit is
+#   overwritten, so their fixes are made there.
+rules:
+  artipacked:
+    ignore:
+      - export_github_data.yml
+  excessive-permissions:
+    ignore:
+      - labels.yml
+  ref-version-mismatch:
+    ignore:
+      - labels.yml
+      - backstage-catalog-helper.yml
+      # cds-snc/sentinel-forward-data-action publishes no release tags to name
+      - copilot-review-sentinel.yml
+  impostor-commit:
+    ignore:
+      - labels.yml
+  archived-uses:
+    ignore:
+      - backstage-catalog-helper.yml
+  github-app:
+    ignore:
+      - backstage-catalog-helper.yml
+  dangerous-triggers:
+    ignore:
+      # workflow_run here only comments on a failed run's pull request: it checks out no code
+      # and reads no artifact, so the run's own code never executes with this token
+      - log_workflow_error.yml

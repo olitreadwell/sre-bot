@@ -28,7 +28,19 @@ def test_en_and_fr_have_the_same_keys() -> None:
 
 
 @pytest.mark.parametrize("filename", _FILES)
-@pytest.mark.parametrize("key", ["schedule.title", "working.title", "schedule.submit", "schedule.close", "result.close"])
+@pytest.mark.parametrize(
+    "key",
+    [
+        "schedule.title",
+        "working.title",
+        "schedule.submit",
+        "schedule.close",
+        "result.close",
+        "reschedule.title",
+        "reschedule.submit",
+        "reschedule.close",
+    ],
+)
 def test_capped_labels_fit_slacks_limit(filename: str, key: str) -> None:
     assert len(_catalogue(filename)[key]) <= _SLACK_TITLE_LIMIT
 
@@ -41,7 +53,7 @@ def test_entry_points_hold_no_sentence_literal() -> None:
         docstrings = {
             id(node.body[0].value)
             for node in ast.walk(tree)
-            if isinstance(node, ast.Module | ast.FunctionDef | ast.ClassDef)
+            if isinstance(node, ast.Module | ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef)
             and node.body
             and isinstance(node.body[0], ast.Expr)
             and isinstance(node.body[0].value, ast.Constant)

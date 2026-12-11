@@ -5,9 +5,8 @@ real loader for one environment) and from the environment with monkeypatch; noth
 stubbed. The Slack ids are deployment configuration: declared empty in base.toml, set in
 production.toml only. The handbook id is non-public: declared empty in base.toml, held by no
 environment file, read only from INCIDENT_RESPONSE__HANDBOOK_ID, and kept out of the repr. The
-legacy upgrade job keys are declared in base.toml at their defaults (mode off); ci and local
-keep them, and production.toml sets the mode back to off after its apply, so every environment
-runs with the job unregistered until its run procedure sets the mode again. The Notify placement folder id is
+legacy upgrade job keys are declared in base.toml at their defaults (mode off); every environment
+keeps them, so the job is unregistered everywhere. The Notify placement folder id is
 non-public like the handbook id. A declared incident's initial status is a setting, declared Open
 in base.toml, so an organisation changes it in configuration, never in code; only an open status
 is accepted. The list rebuild keys are declared in base.toml with the mode off; no environment

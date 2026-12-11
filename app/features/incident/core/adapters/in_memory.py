@@ -17,7 +17,7 @@ invites succeeding). ``InMemoryVideoCall``: the ``GoogleMeetVideoCall`` rules
 (Google references under the tenant, a link only for Google references).
 ``InMemoryMeetingScheduler``: the ``GoogleCalendarMeetingScheduler`` rules (the id
 derived from the key, a replayed key returning the booked meeting and a deleted
-one's key a permanent 409, deleted or unknown meetings not found, a repeated
+one's key a permanent NOT_FOUND, deleted or unknown meetings not found, a repeated
 delete succeeding, patches applying only the fields set). ``InMemoryCalendarAvailability``:
 the ``GoogleCalendarAvailability`` rules (one answer per case-folded address,
 unknown is ``None`` and never free, intervals clipped to the window).
@@ -312,6 +312,28 @@ class InMemoryIncidentStore(IncidentStore):
         stored = self._incidents.get(incident_id)
         if stored is None:
             return no_such_incident()
+        # The field is chosen at runtime; validate_reference has checked its type.
+        changes: dict[str, Any] = {kind.value: reference}
+        updated = replace(stored, **changes)
+        self._incidents[incident_id] = updated
+        return OperationResult.success(data=updated)
+
+    async def replace_reference(
+        self, incident_id: str, kind: ReferenceKind, reference: ResourceReference | None, *, expected_vendor_id: str | None
+    ) -> OperationResult[Incident]:
+        """Replace or remove the reference of ``kind`` while the stored one names ``expected_vendor_id``.
+
+        Raises:
+            ValueError: see ``IncidentStore.replace_reference``.
+        """
+        if reference is not None:
+            validate_reference(kind, reference)
+        stored = self._incidents.get(incident_id)
+        if stored is None:
+            return no_such_incident()
+        current: ResourceReference | None = getattr(stored, kind.value)
+        if (current.vendor_id if current is not None else None) != expected_vendor_id:
+            return OperationResult.success(data=stored) if current == reference else record_conflict()
         # The field is chosen at runtime; validate_reference has checked its type.
         changes: dict[str, Any] = {kind.value: reference}
         updated = replace(stored, **changes)
@@ -961,21 +983,28 @@ class InMemoryMeetingScheduler(MeetingScheduler):
         self.deletions: list[str] = []
         self.fail_with = fail_with
         self.fail_on: dict[str, OperationResult[Any]] = {}
+        self._revision = 0
 
     def _failure(self, operation: str) -> OperationResult[Any] | None:
         return self.fail_with if self.fail_with is not None else self.fail_on.get(operation)
 
+    def _next_version(self) -> str:
+        self._revision += 1
+        return f'"{self._revision}"'
+
     def edit_by_hand(self, meeting_id: str, **fields: Any) -> None:
-        """Replace fields of a stored meeting, as a hand edit on the calendar does."""
-        self.meetings[meeting_id] = replace(self.meetings[meeting_id], **fields)
+        """Replace fields of a stored meeting, as a hand edit on the calendar does, giving it a new version."""
+        self.meetings[meeting_id] = replace(self.meetings[meeting_id], **fields, version=self._next_version())
 
     async def create(self, request: MeetingRequest) -> OperationResult[MeetingBooking]:
-        """Book the meeting under the id its key derives; a replay returns it marked replayed, a deleted one's key is a 409."""
+        """Book the meeting under the id its key derives; a replay returns it marked replayed, a deleted one's key is a permanent NOT_FOUND."""
         if (failure := self._failure("create")) is not None:
             return failure
         meeting_id = meeting_event_id(request.idempotency_key)
         if meeting_id in self.deleted:
-            return OperationResult.permanent_error(f"meeting {meeting_id} was deleted; a new booking needs a new key", "409")
+            return OperationResult.permanent_error(
+                f"meeting {meeting_id} was deleted; a new booking needs a new key", ErrorCode.NOT_FOUND
+            )
         if meeting_id in self.meetings:
             return OperationResult.success(MeetingBooking(meeting=self.meetings[meeting_id], replayed=True))
         meeting = ScheduledMeeting(
@@ -987,6 +1016,7 @@ class InMemoryMeetingScheduler(MeetingScheduler):
             url=f"https://calendar.google.com/calendar/event?eid={meeting_id}",
             video_url=f"https://meet.google.com/{meeting_id[:3]}-{meeting_id[3:7]}-{meeting_id[7:10]}",
             attendees=request.attendees,
+            version=self._next_version(),
         )
         self.meetings[meeting_id] = meeting
         self.requests.append(request)
@@ -1000,19 +1030,24 @@ class InMemoryMeetingScheduler(MeetingScheduler):
             return _meeting_not_found(meeting_id)
         return OperationResult.success(self.meetings[meeting_id])
 
-    async def patch(self, meeting_id: str, change: MeetingChange) -> OperationResult[ScheduledMeeting]:
-        """Apply only the fields the change sets; a deleted or unknown meeting is not found."""
+    async def patch(
+        self, meeting_id: str, change: MeetingChange, *, if_version: str | None = None
+    ) -> OperationResult[ScheduledMeeting]:
+        """Apply only the fields the change sets; a deleted or unknown meeting is not found, a stale version a conflict."""
         if (failure := self._failure("patch")) is not None:
             return failure
         if meeting_id in self.deleted or meeting_id not in self.meetings:
             return _meeting_not_found(meeting_id)
         meeting = self.meetings[meeting_id]
+        if if_version is not None and meeting.version != if_version:
+            return OperationResult.permanent_error(f"meeting {meeting_id} changed since it was read", ErrorCode.WRITE_CONFLICT)
         updated = replace(
             meeting,
             title=change.title if change.title is not None else meeting.title,
             start=change.start if change.start is not None else meeting.start,
             end=change.end if change.end is not None else meeting.end,
             attendees=change.attendees if change.attendees is not None else meeting.attendees,
+            version=self._next_version(),
         )
         self.meetings[meeting_id] = updated
         self.changes.append((meeting_id, change))

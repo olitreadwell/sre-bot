@@ -11,20 +11,45 @@ and each one-time message is posted once (a claim per message). One run per inci
 holds the run claim at a time; a second is refused with ``DECLARE_IN_PROGRESS``.
 
 Steps, in order: the record; the conversation (``ensure_conversation``) and its primary
-binding; who is on call for the chosen placement's schedule (the on-call capability);
-the report filed in the placement with its placeholders; the video call; then, in the
-conversation, its topic, purpose and canvas, the report and video call bookmarks and
-links, the severity warning, the source alert, the announcement, the invites (the
-declarer, the on-call people, and the security, policy and Notify management groups,
-each group only when its id is configured), the on-call notice when nobody on call
-could be invited, and the next steps; last, the list row, written whatever failed
-before it. Each message posted to a conversation is rendered in that conversation's
+binding; the announcement and one invite of the declarer and the security, policy and
+Notify management groups (each group only when its id is configured), so the declarer
+is in the channel and it is announced within a few calls of the submission; then the
+later phase: who is on call for the chosen placement's schedule (the on-call
+capability), the report copied into the placement, the video call created and the
+conversation's topic, purpose and canvas set, all at the same time; the report's and
+the video call's references written to the record one at a time (each write needs the
+version the last one returned); the report's placeholders filled and a second invite
+of the on-call people not invited already, at the same time; then, in the
+conversation and in this order, the report and video call bookmarks and links, the
+severity warning, the source alert, the on-call notice when nobody on call could be
+invited, and the next steps; last, the list row, written whatever failed before it
+(decisions/incident-management.md, Declare).
+
+The later phase's calls run with ``asyncio.gather(..., return_exceptions=True)``: a
+call that raises does not cancel the others, since a cancelled await does not stop a
+Google call already running in a worker thread (decisions/outbound-clients.md) and the
+document or space it creates would go unrecorded. Every call finishes, each created
+reference is written, then the first exception, in the calls' order, is raised.
+Each message posted to a conversation is rendered in that conversation's
 languages, read from the chat surface's language policy.
+
+A caller may pass a ``DeclareProgress``: it is told once the declarer was invited to
+the conversation, so an entry point can show the declarer the channel before the
+declare returns; it is never told when there is no conversation or that invite failed.
+
+``incident_declared`` logs the run's duration and each step's in seconds
+(``duration_s``, ``<step>_duration_s``, decisions/observability.md; the later phase's
+steps overlap, so they add up to more than the run) and ``announced_after_s``, the time
+from the run's start to the announcement's post when this run posted it; a refused
+record write logs ``record_duration_s``.
 """
 
+import asyncio
+import time
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
+from typing import Protocol
 from uuid import UUID, uuid5
 
 import structlog
@@ -48,7 +73,9 @@ from features.incident.core.api import (
     PlacementScheduleLookup,
     ReferenceKind,
     ReportPlacement,
+    ReportReference,
     VideoCall,
+    VideoCallReference,
     incident_conversation_names,
 )
 from features.incident.response.interfaces import Claims, DeclareTexts
@@ -62,6 +89,7 @@ DECLARE_NAMESPACE = UUID("6f1c3a52-9d0e-4d61-9a3b-1f2e7c4b8a90")
 """The namespace of incident ids derived from a declare's idempotency key (uuid5); never changed."""
 
 _DONE = StageResult(StageOutcome.DONE)
+_RAISED = StageResult(StageOutcome.FAILED, reason="raised")
 
 
 @dataclass(frozen=True)
@@ -148,6 +176,14 @@ class DeclarePolicy:
         )
 
 
+class DeclareProgress(Protocol):
+    """Told how a declare is going while it runs, by the entry point that started it."""
+
+    async def joined(self, incident: Incident) -> None:
+        """The declarer was invited to ``incident``'s conversation; told once per run, never when that invite failed."""
+        ...
+
+
 @dataclass(frozen=True)
 class Declared:
     """A committed declare: the incident as stored and each step's outcome.
@@ -178,7 +214,11 @@ def declare_claim_key(incident_id: str) -> str:
 
 
 async def declare(
-    request: DeclareRequest, ports: DeclarePorts, policy: DeclarePolicy, texts: DeclareTexts
+    request: DeclareRequest,
+    ports: DeclarePorts,
+    policy: DeclarePolicy,
+    texts: DeclareTexts,
+    progress: DeclareProgress | None = None,
 ) -> OperationResult[Declared]:
     """Declare an incident, or retry a declare under the same key.
 
@@ -187,6 +227,7 @@ async def declare(
         ports: The stores and systems written through.
         policy: The organisation's declare choices.
         texts: The words of every message, rendered by the caller.
+        progress: Told once the declarer was invited to the conversation; never when that invite failed.
 
     Returns:
         The committed declare with each step's outcome; ``DECLARE_IN_PROGRESS`` while
@@ -201,13 +242,18 @@ async def declare(
             "This incident's declare is already running", error_code=ErrorCode.DECLARE_IN_PROGRESS
         )
     try:
-        return await _run(incident_id, request, ports, policy, texts)
+        return await _run(incident_id, request, ports, policy, texts, progress)
     finally:
         await ports.claims.release(run_key, run.claim_token)
 
 
 async def _run(
-    incident_id: str, request: DeclareRequest, ports: DeclarePorts, policy: DeclarePolicy, texts: DeclareTexts
+    incident_id: str,
+    request: DeclareRequest,
+    ports: DeclarePorts,
+    policy: DeclarePolicy,
+    texts: DeclareTexts,
+    progress: DeclareProgress | None,
 ) -> OperationResult[Declared]:
     new = Incident(
         id=incident_id,
@@ -220,9 +266,16 @@ async def _run(
         severity=request.severity,
         source_alert=request.source_alert,
     )
+    clock = _Clock()
     written = await ports.incidents.create(new)
+    clock.lap("record")
     if not written.is_success or written.data is None:
-        logger.warning("incident_declare_record_failed", incident_id=incident_id, status=written.status.value)
+        logger.warning(
+            "incident_declare_record_failed",
+            incident_id=incident_id,
+            status=written.status.value,
+            record_duration_s=clock.seconds("record"),
+        )
         return OperationResult.error(
             status=written.status,
             message=written.message or "The incident could not be recorded",
@@ -231,35 +284,42 @@ async def _run(
         )
     incident = written.data
     created = incident == new
-    step = _Steps(incident, request, ports, policy, texts)
+    step = _Steps(incident, request, ports, policy, texts, clock)
 
     conversation = await step.conversation()
-    people, on_call = await step.on_call()
-    report = await step.report(people)
-    video_call = await step.video_call()
-    messages, invites = await step.in_conversation(people, on_call)
+    clock.lap("conversation")
+    announced_early, invited_early = await step.early(progress)
+    clock.lap("messages")
+    # The later phase runs in the listener until the queue exists. TODO(TASK-165.2): move it onto the queue.
+    later = await step.later()
+    clock.restart()
+    messages, invites = _combined(announced_early, later.messages), _combined(invited_early, later.invites)
     list_row = stage_result(await ports.projection.append_row(step.incident))
+    clock.lap("list_row")
+    announced = {} if step.announced_after_s is None else {"announced_after_s": step.announced_after_s}
 
     logger.info(
         "incident_declared",
         incident_id=incident_id,
         created=created,
         conversation=conversation.outcome.value,
-        on_call=on_call.outcome.value,
-        report=report.outcome.value,
-        video_call=video_call.outcome.value,
+        on_call=later.on_call.outcome.value,
+        report=later.report.outcome.value,
+        video_call=later.video_call.outcome.value,
         messages=messages.outcome.value,
         invites=invites.outcome.value,
         list_row=list_row.outcome.value,
+        **clock.fields(),
+        **announced,
     )
     return OperationResult.success(
         Declared(
             incident=step.incident,
             created=created,
             conversation=conversation,
-            on_call=on_call,
-            report=report,
-            video_call=video_call,
+            on_call=later.on_call,
+            report=later.report,
+            video_call=later.video_call,
             messages=messages,
             invites=invites,
             list_row=list_row,
@@ -267,19 +327,93 @@ async def _run(
     )
 
 
+class _Clock:
+    """One run's step durations, in seconds with millisecond precision.
+
+    ``lap`` closes the step that ran since the previous lap; a step timed inside it with
+    ``took`` counts on its own and not in the lap. A step awaited through ``timed`` counts
+    its own time whatever else runs at once, and ``restart`` leaves that time out of
+    the next lap. A step lapped or timed twice (the messages and invites of both
+    phases) adds both. A step that did not run logs 0.0.
+    """
+
+    _STEPS = ("record", "conversation", "on_call", "report", "video_call", "messages", "invites", "list_row")
+
+    def __init__(self) -> None:
+        self._start = time.perf_counter()
+        self._mark = self._start
+        self._inner = 0.0
+        self._seconds: dict[str, float] = {}
+
+    def lap(self, step: str) -> None:
+        now = time.perf_counter()
+        self._seconds[step] = self._seconds.get(step, 0.0) + now - self._mark - self._inner
+        self._mark = now
+        self._inner = 0.0
+
+    def took(self, step: str, started: float) -> None:
+        elapsed = time.perf_counter() - started
+        self._seconds[step] = self._seconds.get(step, 0.0) + elapsed
+        self._inner += elapsed
+
+    async def timed[T](self, step: str, work: Awaitable[T]) -> T:
+        """Await ``work`` and add the time it took to ``step``."""
+        started = time.perf_counter()
+        try:
+            return await work
+        finally:
+            self._seconds[step] = self._seconds.get(step, 0.0) + time.perf_counter() - started
+
+    def restart(self) -> None:
+        """Start the next lap now; what ran since the last lap was timed with ``timed``."""
+        self._mark = time.perf_counter()
+        self._inner = 0.0
+
+    def since_start(self) -> float:
+        return _rounded(time.perf_counter() - self._start)
+
+    def seconds(self, step: str) -> float:
+        return _rounded(self._seconds.get(step, 0.0))
+
+    def fields(self) -> dict[str, float]:
+        """The run's ``duration_s`` and every step's ``<step>_duration_s``, for the declared event."""
+        return {"duration_s": self.since_start()} | {f"{step}_duration_s": self.seconds(step) for step in self._STEPS}
+
+
+@dataclass(frozen=True)
+class _Later:
+    """The later phase's outcomes."""
+
+    on_call: StageResult
+    report: StageResult
+    video_call: StageResult
+    messages: StageResult
+    invites: StageResult
+
+
 class _Steps:
     """One declare run's steps over the incident as last written."""
 
     def __init__(
-        self, incident: Incident, request: DeclareRequest, ports: DeclarePorts, policy: DeclarePolicy, texts: DeclareTexts
+        self,
+        incident: Incident,
+        request: DeclareRequest,
+        ports: DeclarePorts,
+        policy: DeclarePolicy,
+        texts: DeclareTexts,
+        clock: _Clock,
     ) -> None:
         self.incident = incident
+        self.announced_after_s: float | None = None
+        self._clock = clock
         self._request = request
         self._ports = ports
         self._policy = policy
         self._texts = texts
         self._new_report = False
         self._new_video_call = False
+        self._declarer_invited = False
+        self._invited: list[str] = []
 
     async def conversation(self) -> StageResult:
         """Find or create the conversation and bind it as the primary; skipped without a chat platform."""
@@ -334,48 +468,144 @@ class _Steps:
             return (), stage_result(people)
         return people.data, _DONE
 
-    async def report(self, people: tuple[OnCallPerson, ...]) -> StageResult:
-        """Create the report in the placement and fill its placeholders; skipped when the record names one."""
-        if self.incident.report is not None:
-            return _DONE
-        reports = self._ports.reports
-        created = await reports.create_from_template(self.incident.title, self._request.placement)
-        if not created.is_success or created.data is None:
-            return stage_result(created)
-        stored = self._keep(await self._ports.incidents.set_reference(self.incident.id, ReferenceKind.REPORT, created.data))
-        if stored.outcome is not StageOutcome.DONE:
-            return stored
-        self._new_report = True
-        values = self._texts.report_placeholders(self.incident, self.incident.conversation, people)
-        return stage_result(await reports.replace_placeholders(created.data, values))
+    async def later(self) -> _Later:
+        """Run the independent calls at once, write the references one at a time, then post in order.
 
-    async def video_call(self) -> StageResult:
-        """Create the video call; skipped when the record names one."""
+        A call that raised counts as failed and every follower step the other results allow
+        still runs (the report stored is filled, the channel's posts are made); the first
+        exception is raised after them. A retry skips what the record already names, so
+        work left undone here would never be done.
+        """
+        clock = self._clock
+        found, copied, created, set_up = await asyncio.gather(
+            clock.timed("on_call", self.on_call()),
+            clock.timed("report", self._copy_report()),
+            clock.timed("video_call", self._create_video_call()),
+            clock.timed("messages", self._set_up()),
+            return_exceptions=True,
+        )
+        report = await clock.timed("report", self._store_report(copied))
+        video_call = await clock.timed("video_call", self._store_video_call(created))
+        people, on_call = ((), _RAISED) if isinstance(found, BaseException) else found
+        filled, invites = await asyncio.gather(
+            clock.timed("report", self._fill_report(report, people)),
+            clock.timed("invites", self._invite_on_call_people(people)),
+            return_exceptions=True,
+        )
+        messages = await clock.timed("messages", self._posts([_RAISED] if isinstance(set_up, BaseException) else set_up, on_call))
+        _raise_first(found, copied, created, set_up, filled, invites)
+        return _Later(
+            on_call=on_call,
+            report=_settled(filled),
+            video_call=video_call,
+            messages=messages,
+            invites=_settled(invites),
+        )
+
+    async def _copy_report(self) -> OperationResult[ReportReference] | None:
+        """Copy the report into the placement; ``None`` when the record names one."""
+        if self.incident.report is not None:
+            return None
+        return await self._ports.reports.create_from_template(self.incident.title, self._request.placement)
+
+    async def _create_video_call(self) -> OperationResult[VideoCallReference] | None:
+        """Create the video call; ``None`` when the record names one."""
         if self.incident.video_call is not None:
+            return None
+        return await self._ports.video_calls.create()
+
+    async def _store_report(self, copied: OperationResult[ReportReference] | None | BaseException) -> StageResult:
+        """Write the copied report's reference to the record; nothing when the copy failed or raised."""
+        if copied is None:
             return _DONE
-        created = await self._ports.video_calls.create()
+        if isinstance(copied, BaseException):
+            return _RAISED
+        if not copied.is_success or copied.data is None:
+            return stage_result(copied)
+        stored = self._keep(await self._ports.incidents.set_reference(self.incident.id, ReferenceKind.REPORT, copied.data))
+        self._new_report = stored.outcome is StageOutcome.DONE
+        return stored
+
+    async def _store_video_call(self, created: OperationResult[VideoCallReference] | None | BaseException) -> StageResult:
+        """Write the created video call's reference to the record; nothing when the create failed or raised."""
+        if created is None:
+            return _DONE
+        if isinstance(created, BaseException):
+            return _RAISED
         if not created.is_success or created.data is None:
             return stage_result(created)
         stored = self._keep(await self._ports.incidents.set_reference(self.incident.id, ReferenceKind.VIDEO_CALL, created.data))
         self._new_video_call = stored.outcome is StageOutcome.DONE
         return stored
 
-    async def in_conversation(self, people: tuple[OnCallPerson, ...], on_call: StageResult) -> tuple[StageResult, StageResult]:
-        """Set up, link, announce and invite in the conversation; both skipped when there is none."""
+    async def _fill_report(self, stored: StageResult, people: tuple[OnCallPerson, ...]) -> StageResult:
+        """Fill the placeholders of the report this run stored, naming the on-call people."""
+        report = self.incident.report
+        if not self._new_report or report is None:
+            return stored
+        values = self._texts.report_placeholders(self.incident, self.incident.conversation, people)
+        return stage_result(await self._ports.reports.replace_placeholders(report, values))
+
+    async def _set_up(self) -> list[StageResult] | None:
+        """Set the conversation's topic, purpose and canvas at once; ``None`` without a conversation."""
+        chat = self._ports.chat
+        conversation = self.incident.conversation
+        if chat is None or conversation is None:
+            return None
+        talk = chat.conversations
+        texts = self._texts
+        incident = self.incident
+        set_up = await _all(
+            talk.set_topic(conversation, texts.topic(incident)),
+            talk.set_purpose(conversation, texts.purpose(incident)),
+            talk.create_canvas(conversation, texts.canvas(incident)),
+        )
+        return [stage_result(result) for result in set_up]
+
+    async def early(self, progress: DeclareProgress | None) -> tuple[StageResult, StageResult]:
+        """Announce the incident and invite the declarer and the groups, then tell ``progress``; skipped without a conversation."""
         chat = self._ports.chat
         conversation = self.incident.conversation
         if chat is None or conversation is None:
             skipped = StageResult(StageOutcome.SKIPPED, reason="no_conversation")
             return skipped, skipped
         talk = chat.conversations
+        incident = self.incident
+        announced = StageResult(StageOutcome.SKIPPED, reason="no_announcement_channel")
+        if self._policy.announcement_channel_id:
+            channel = ConversationReference(
+                system=conversation.system, tenant=conversation.tenant, vendor_id=self._policy.announcement_channel_id
+            )
+            announcement = self._texts.announcement(incident, conversation, _languages(chat, channel))
+            announced = await self._once("announcement", lambda: talk.post(channel, announcement))
+            if announced.outcome is StageOutcome.DONE:
+                self.announced_after_s = self._clock.since_start()
+        started = time.perf_counter()
+        invites = await self._invite_declarer_and_groups(talk, conversation)
+        self._clock.took("invites", started)
+        if progress is not None and self._declarer_invited:
+            await progress.joined(incident)
+        return announced, invites
+
+    async def _invite_on_call_people(self, people: tuple[OnCallPerson, ...]) -> StageResult:
+        """Invite the on-call people not invited already; skipped without a conversation."""
+        chat = self._ports.chat
+        conversation = self.incident.conversation
+        if chat is None or conversation is None:
+            return StageResult(StageOutcome.SKIPPED, reason="no_conversation")
+        return await self._invite_on_call(chat.conversations, conversation, people)
+
+    async def _posts(self, set_up: list[StageResult] | None, on_call: StageResult) -> StageResult:
+        """Link and post in the conversation, one at a time in a fixed order; skipped without a conversation."""
+        chat = self._ports.chat
+        conversation = self.incident.conversation
+        if chat is None or conversation is None or set_up is None:
+            return StageResult(StageOutcome.SKIPPED, reason="no_conversation")
+        talk = chat.conversations
         texts = self._texts
         incident = self.incident
         here = _languages(chat, conversation)
-        results: list[StageResult] = [
-            stage_result(await talk.set_topic(conversation, texts.topic(incident))),
-            stage_result(await talk.set_purpose(conversation, texts.purpose(incident))),
-            stage_result(await talk.create_canvas(conversation, texts.canvas(incident))),
-        ]
+        results = list(set_up)
         if self._new_report and incident.report is not None and incident.report.url:
             results.append(stage_result(await talk.add_bookmark(conversation, texts.report_bookmark(), incident.report.url)))
             results.append(stage_result(await talk.post(conversation, texts.report_posted(incident.report, here))))
@@ -389,19 +619,12 @@ class _Steps:
         alert = incident.source_alert
         if alert is not None:
             results.append(await self._once("source_alert", lambda: self._post_source_alert(talk, conversation, alert, here)))
-        if self._policy.announcement_channel_id:
-            channel = ConversationReference(
-                system=conversation.system, tenant=conversation.tenant, vendor_id=self._policy.announcement_channel_id
-            )
-            announcement = texts.announcement(incident, conversation, _languages(chat, channel))
-            results.append(await self._once("announcement", lambda: talk.post(channel, announcement)))
-        invites = await self._invite(talk, conversation, people)
         if on_call.outcome is not StageOutcome.DONE:
             notice = texts.on_call_unavailable(incident, here)
             results.append(await self._once("on_call_unavailable", lambda: talk.post(conversation, notice)))
         steps = texts.next_steps(incident, here)
         results.append(await self._once("next_steps", lambda: talk.post(conversation, steps)))
-        return _first_failure(results), invites
+        return _first_failure(results)
 
     async def _post_source_alert(
         self,
@@ -417,25 +640,38 @@ class _Steps:
         posted = await talk.post(conversation, self._texts.source_alert_posted(alert, languages))
         return OperationResult.success() if posted.is_success else _as_none(posted)
 
-    async def _invite(
-        self, talk: IncidentConversation, conversation: ConversationReference, people: tuple[OnCallPerson, ...]
-    ) -> StageResult:
-        """Invite the declarer, the on-call people and each configured group in one call, each account once."""
+    async def _invite_declarer_and_groups(self, talk: IncidentConversation, conversation: ConversationReference) -> StageResult:
+        """Invite the declarer and each configured group's members in one call, each account once."""
         results: list[StageResult] = []
         accounts: list[str] = [self._request.declarer]
-        on_call_ids, by_email = _on_call_accounts(people, conversation)
-        accounts.extend(on_call_ids)
-        if by_email:
-            found = await talk.account_ids_for(conversation, by_email)
-            results.append(stage_result(found))
-            accounts.extend(found.data or ())
         for group_id in self._groups():
             members = await talk.group_members(conversation, group_id)
             if not members.is_success:
                 logger.warning("incident_declare_group_read_failed", incident_id=self.incident.id, group_id=group_id)
             results.append(stage_result(members))
             accounts.extend(members.data or ())
-        results.append(stage_result(await talk.invite(conversation, _unique(accounts))))
+        accounts = _unique(accounts)
+        invited = stage_result(await talk.invite(conversation, accounts))
+        self._declarer_invited = invited.outcome is StageOutcome.DONE
+        if self._declarer_invited:
+            self._invited = accounts
+        results.append(invited)
+        return _first_failure(results)
+
+    async def _invite_on_call(
+        self, talk: IncidentConversation, conversation: ConversationReference, people: tuple[OnCallPerson, ...]
+    ) -> StageResult:
+        """Invite the on-call people the early invite did not include, in one call; no call when there is nobody left."""
+        results: list[StageResult] = []
+        on_call_ids, by_email = _on_call_accounts(people, conversation)
+        accounts = list(on_call_ids)
+        if by_email:
+            found = await talk.account_ids_for(conversation, by_email)
+            results.append(stage_result(found))
+            accounts.extend(found.data or ())
+        remaining = [account for account in _unique(accounts) if account not in self._invited]
+        if remaining:
+            results.append(stage_result(await talk.invite(conversation, remaining)))
         return _first_failure(results)
 
     def _groups(self) -> list[str]:
@@ -500,6 +736,39 @@ def _on_call_accounts(people: Sequence[OnCallPerson], conversation: Conversation
 
 def _unique(account_ids: Sequence[str]) -> list[str]:
     return list(dict.fromkeys(account_id for account_id in account_ids if account_id))
+
+
+def _rounded(seconds: float) -> float:
+    return round(max(seconds, 0.0), 3)
+
+
+def _combined(first: StageResult, second: StageResult) -> StageResult:
+    """One stage's outcome over both phases: the first failure, else done when either was done, else the later skip."""
+    failed = _first_failure((first, second))
+    if failed.outcome is StageOutcome.FAILED or StageOutcome.DONE in (first.outcome, second.outcome):
+        return failed
+    return second
+
+
+async def _all[T](*work: Awaitable[T]) -> list[T]:
+    """Await every call at once; once all finished, raise the first exception in order, else return the results."""
+    settled = await asyncio.gather(*work, return_exceptions=True)
+    _raise_first(*settled)
+    return [_settled(result) for result in settled]
+
+
+def _raise_first(*settled: object) -> None:
+    """Raise the first exception among gathered results, in the order they were gathered."""
+    for result in settled:
+        if isinstance(result, BaseException):
+            raise result
+
+
+def _settled[T](result: T | BaseException) -> T:
+    """A gathered result, or its exception raised."""
+    if isinstance(result, BaseException):
+        raise result
+    return result
 
 
 def _first_failure(results: Sequence[StageResult]) -> StageResult:

@@ -11,6 +11,19 @@ Turns inbound webhook deliveries from senders that cannot hold an identity (AWS 
 - `entrypoints/http.py`: `POST /hook/{webhook_id}` (built, not mounted yet): instance lookup, media type, a body cap per protocol, verify and decode, persist, inline processing, and the responses table. `entrypoints/http_aws_sns.py` and `http_legacy_slack_json.py` are the wire protocols; `domain/strict_json.py` parses every body strictly (RFC 7493).
 - `adapters/aws_sns.py`: SNS certificate fetches and subscription confirmations on async httpx (SNS hosts only, no redirects), with a bounded certificate cache.
 - `domain/inbox.py`, `store.py` and `service.py`: the durable inbox on the records contract. The item's conditional insert is the delivery dedupe; transitions are guarded on state and owner; each finished target is recorded so a retry repeats none; `WebhookProcessor` persists, processes inline within the deadline and sweeps due items.
+- `domain/admin.py`, `WebhookAdminService` in `service.py` and `providers.build_webhook_admin`: the control plane. Reads (`InstanceRecord`, never the URL token; an unknown state, auth tier, protocol or revision is named in `unreadable` and refuses every write), a listing paged in memory with an opaque token, updates with a field mask, disable and enable (writing `state`), the delivery list and replay. Every write is guarded on `revision` with a per-call `last_write_id`, and every write and refusal is one audit event through `capabilities.audit.api`.
+- `entrypoints/http_admin.py`: the control plane's HTTP binding, mounted by `register_routes` under the `webhook-admin` tag. Every route authenticates the caller and requires `webhooks.admin` (declared by `register_permissions`: role, write, not privileged), so it answers 403 to everyone until a role grants it.
+
+  | Method | Path | Does |
+  | --- | --- | --- |
+  | GET | `/api/v1/webhooks` | One page of instances (`page_size`, `page_token`) |
+  | GET | `/api/v1/webhooks/{instance_ref}` | One instance, with its `ETag` and `etag` field |
+  | GET | `/api/v1/webhooks/{instance_ref}/observations` | What the legacy route observed |
+  | PATCH | `/api/v1/webhooks/{instance_ref}` | Writes the fields present; `If-Match` required (428 absent, 412 false, `*` any) |
+  | POST | `/api/v1/webhooks/{instance_ref}/disable`, `/enable` | Writes `state`; `If-Match` checked when sent |
+  | GET | `/api/v1/webhooks/{instance_ref}/deliveries` | The last deliveries (`limit`), never a payload |
+  | POST | `/api/v1/webhooks/{instance_ref}/deliveries/{delivery_id}/replay` | Makes a dead or render_failed delivery due now |
+
 - `entrypoints/jobs.py`: the leased sweeper job (built, not registered yet).
 - `domain/instance_upgrade.py` and `entrypoints/instance_upgrade_job.py`: the leased job that brings legacy webhook records to the instance shape (off by default; run procedure below).
 - `domain/observation.py` and `observe_delivery` in `service.py`: what a delivery the legacy route answered showed, recorded on its instance (transitional; section below).
@@ -42,7 +55,10 @@ legacy path and the legacy on/off switch keeps working. It ships with `[webhooks
   `failures` and `pending` 0 (a failed read also reports `pending` 0). A pull request then sets the mode back to `off`:
   one record the job refuses (the legacy create accepts a spaces-only name) fails every run while
   the mode is on. A developer switches it on for themselves with `WEBHOOKS__UPGRADE_MODE` in `app/.env`.
-- **Runs so far.** Production: applied 2026-12-01, off since (123 records, one run).
+- **Runs so far.** Production: applied 2026-12-01, off since (123 records, one run); dry run on
+  again from 2026-12-10 (123 scanned, 0 to upgrade) as a guard until the management API is lit; then
+  apply only if a report shows records to upgrade, then off. Read production with
+  `env -u AWS_ENDPOINT_URL_DYNAMODB` in the devcontainer, or the counts come from the local table.
 - **Rerun.** The legacy create writes records without the marker until it is deleted, so run the job
   again before the instances are assigned a protocol, before the management API lists them (it reads
   by `instance_ref`) and after the legacy create is gone; confirm a complete run before the job is deleted.
@@ -69,6 +85,37 @@ transitional writer outside `WebhookAdmin`, deleted with the legacy route.
   `env -u AWS_ENDPOINT_URL_DYNAMODB`); the filter drops the `id` attribute, the URL token:
   `aws dynamodb scan --region ca-central-1 --table-name webhooks --output json | jq '[.Items[] | {instance_ref: .instance_ref.S, name: .name.S, observed: with_entries(select(.key | startswith("observed_")))}]'`.
   An instance with no `observed_*` attribute has sent nothing since the observation shipped.
+
+## SNS sender accounts
+
+AWS SNS subscriptions and notifications are accepted only from the organisation's AWS accounts
+(decisions/security.md Webhooks, INF-039). The list is `[webhooks] sns_sender_accounts` in the
+environment's configuration file (`app/config/production.toml`); ci and local list none, so they
+refuse every subscription.
+
+- **What it does.** A `SubscriptionConfirmation` or `UnsubscribeConfirmation` whose `TopicArn` names an
+  unlisted account answers 403 and fetches nothing, in either mode. A notification from one is
+  delivered and reported under `sns_sender_account_mode = "report_only"` and answers 403 under
+  `"enforce"`. The Notify leaked-key handler revokes only for a listed account, in either mode. The
+  legacy route and the pipeline's SNS entry point apply the same floor; on the pipeline an instance
+  whose `topic_arns` is set accepts its own topics only, whatever their account, and while it is empty
+  a kind's handler runs only for a listed account (`webhook_handler_skipped` on the `security_audit`
+  logger, reason `sender_unlisted`).
+- **Signals.** Each unlisted message logs `webhook_sns_sender_unlisted` (WARNING, logger
+  `security_audit`: `verdict`, `message_class`, `account`, `instance_ref`, `mode`) from either entry
+  point; on the legacy route the ops channel also hears of each (instance, account) pair once while the process remembers it (`sns_unlisted_sender_memory`
+  pairs, least recently seen forgotten first, then reported again). A confirmed or ended subscription is an audit
+  record (`webhooks.subscription.confirm` or `.delete`, surface `webhook`) in the audit table.
+- **Listing an account.** An owner asks in the SRE channel, naming the account and the topic. Check the
+  account belongs to the organisation (AWS Organizations, or the account's owner team), then open a pull
+  request adding the 12 digits to `sns_sender_accounts` in `app/config/production.toml`; the list is
+  sorted, an account id is not secret (decisions/configuration.md). Once it deploys, the owner
+  re-requests the subscription confirmation from the SNS console (Subscriptions, Request confirmation),
+  since the refused one was never fetched. Personal sandbox accounts are listed only when their owner asks.
+- **Finding refusals.** CloudWatch Logs Insights on `/ecs/sre-bot-app`:
+  `fields @timestamp, verdict, message_class, account, instance_ref | filter event = "webhook_sns_sender_unlisted" | stats count() by account, instance_ref, verdict`.
+- **Enforcing.** Once the report shows no unlisted notification for a soak the owner agrees, a pull
+  request sets `sns_sender_account_mode = "enforce"` in `production.toml`.
 
 ## Classification
 

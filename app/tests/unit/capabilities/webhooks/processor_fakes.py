@@ -16,7 +16,7 @@ from typing import Any
 from capabilities.webhooks.domain.events import EventType, InboundEvent
 from capabilities.webhooks.domain.extensions import EventAction, EventContext, EventHandler
 from capabilities.webhooks.domain.inbox import InboxItem, ItemKind, ProtocolDelivery, item_key
-from capabilities.webhooks.domain.kinds import AuthTier, Destination, Owner, WebhookInstance
+from capabilities.webhooks.domain.kinds import AuthTier, Destination, Owner, TeamConversation, WebhookInstance
 from capabilities.webhooks.domain.messages import OutboundMessage
 from capabilities.webhooks.schemas import sender_kinds_content_kind
 from capabilities.webhooks.service import RegisteredConsumer, WebhookExtensions, WebhookProcessor
@@ -29,6 +29,7 @@ from contracts.workplace import WorkplaceSystem
 from infrastructure.content.in_memory import InMemoryContentCatalogue
 from infrastructure.records.in_memory import InMemoryRecordStore
 from tests.unit.capabilities.webhooks.conftest import build_kind, kind_document, payload
+from tests.unit.capabilities.webhooks.sns_signing import TOPIC
 
 START = datetime(2026, 11, 27, 12, 0, tzinfo=UTC)
 C1 = Destination(WorkplaceSystem.SLACK, "T1", "C1", triage=True)
@@ -129,11 +130,12 @@ def instance(**changes: Any) -> WebhookInstance:
     values: dict[str, Any] = {
         "instance_ref": "ref-1",
         "name": "budgets",
-        "owner": Owner("sre", "sre@example.com"),
+        "owner": Owner("sre", TeamConversation(WorkplaceSystem.SLACK, "T1", "C-TEAM")),
         "auth_tier": AuthTier.LEGACY,
         "protocol": "aws_sns",
         "sender_kinds": ("budget-alert",),
         "destinations": (C1, C2),
+        "topic_arns": (TOPIC,),  # the signed test topic; account-list tests pass ()
     }
     values.update(changes)
     return WebhookInstance(**values)

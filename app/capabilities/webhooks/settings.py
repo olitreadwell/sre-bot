@@ -11,10 +11,11 @@ from enum import StrEnum
 from functools import lru_cache
 from typing import Self
 
-from pydantic import Field, model_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import SettingsConfigDict
 
 from capabilities.webhooks.domain.limits import WebhookLimits
+from capabilities.webhooks.domain.sns_senders import SnsSenderMode, SnsSenderPolicy
 from contracts.configuration import ConfigurationError, ConfigurationSlice, installed_configuration_files
 
 
@@ -110,6 +111,37 @@ class WebhooksSettings(ConfigurationSlice):
         default=86400, ge=60, description="How long a fetched SNS certificate is kept."
     )
     sns_certificate_cache_size: int = Field(default=32, ge=1, description="Most SNS certificates kept at once.")
+    sns_sender_accounts: tuple[str, ...] = Field(
+        default=(),
+        description="AWS accounts (12 digits) whose SNS topics may subscribe a webhook and send to it; none listed refuses every subscription.",
+    )
+    sns_sender_account_mode: SnsSenderMode = Field(
+        default=SnsSenderMode.REPORT_ONLY,
+        description="What a notification from an unlisted account gets: report_only (reported, delivered) or enforce (refused).",
+    )
+    sns_topic_arn_max_chars: int = Field(default=320, ge=1, description="Longest SNS topic ARN the sender check reads.")
+    sns_unlisted_sender_memory: int = Field(
+        default=1000,
+        ge=1,
+        le=100000,
+        description="Unlisted (instance, account) pairs remembered per process; each is reported to operators once while remembered, and again after it is forgotten past this bound.",
+    )
+    max_instances: int = Field(
+        default=500, ge=1, description="Most instances the admin listing reads; past it the listing fails whole."
+    )
+    admin_page_size_default: int = Field(default=50, ge=1, description="Instances on a listing page when none is asked.")
+    admin_page_size_max: int = Field(default=200, ge=1, description="Most instances one listing page may ask for.")
+    admin_deliveries_default: int = Field(default=50, ge=1, description="Deliveries listed when no limit is asked.")
+    admin_deliveries_max: int = Field(default=200, ge=1, description="Most deliveries one listing may ask for.")
+    admin_text_max_chars: int = Field(
+        default=100, ge=1, description="Longest instance name and owner team identifier an update may write."
+    )
+    admin_write_attempts: int = Field(
+        default=2,
+        ge=1,
+        le=5,
+        description="Reads and plans an admin write that names no revision makes before answering a write conflict.",
+    )
     # TODO(TASK-37.6.2): the upgrade_* keys are deleted with the instance upgrade job.
     upgrade_mode: UpgradeMode = Field(
         default=UpgradeMode.OFF, description="Webhook instance upgrade job mode: off (not registered), dry_run or apply."
@@ -130,13 +162,35 @@ class WebhooksSettings(ConfigurationSlice):
     )
     observation_max_topic_arn_chars: int = Field(default=320, ge=1, description="Longest SNS topic ARN recorded.")
 
+    @field_validator("sns_sender_accounts")
+    @classmethod
+    def _accounts_well_formed(cls, accounts: tuple[str, ...]) -> tuple[str, ...]:
+        for account in accounts:
+            if len(account) != 12 or not account.isascii() or not account.isdigit():
+                raise ValueError("each sns_sender_accounts entry must be a 12-digit AWS account id")
+        if len(set(accounts)) != len(accounts):
+            raise ValueError("sns_sender_accounts lists an account more than once")
+        return accounts
+
     @model_validator(mode="after")
     def _bounds_fit(self) -> Self:
         if self.sns_max_message_age_seconds > self.inbox_ttl_seconds:
             raise ValueError("sns_max_message_age_seconds must not exceed inbox_ttl_seconds")
         if self.retry_base_seconds > self.retry_max_seconds:
             raise ValueError("retry_base_seconds must not exceed retry_max_seconds")
+        if self.admin_page_size_default > self.admin_page_size_max:
+            raise ValueError("admin_page_size_default must not exceed admin_page_size_max")
+        if self.admin_deliveries_default > self.admin_deliveries_max:
+            raise ValueError("admin_deliveries_default must not exceed admin_deliveries_max")
         return self
+
+    def sns_sender_policy(self) -> SnsSenderPolicy:
+        """Return the SNS sender-account floor these settings configure."""
+        return SnsSenderPolicy(
+            accounts=frozenset(self.sns_sender_accounts),
+            mode=self.sns_sender_account_mode,
+            max_topic_arn_chars=self.sns_topic_arn_max_chars,
+        )
 
     def limits(self) -> WebhookLimits:
         """Return the limits as the frozen value the engines take."""

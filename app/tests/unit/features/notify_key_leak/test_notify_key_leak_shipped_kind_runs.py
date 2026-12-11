@@ -6,7 +6,7 @@ method. Assertions read what each edge received, what the inbox kept, and every 
 
 import json
 from collections.abc import Iterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -17,7 +17,7 @@ from slack_sdk.web.async_client import AsyncWebClient
 from structlog.testing import capture_logs
 
 from capabilities.webhooks.domain.inbox import InboxItem, ItemKind, ItemState, ProtocolDelivery, item_key
-from capabilities.webhooks.domain.kinds import AuthTier, Owner, WebhookInstance
+from capabilities.webhooks.domain.kinds import AuthTier, Owner, TeamConversation, WebhookInstance
 from capabilities.webhooks.schemas import sender_kinds_content_kind
 from capabilities.webhooks.service import WebhookExtensionError, WebhookExtensions, WebhookProcessor, initialize_extensions
 from capabilities.webhooks.settings import get_webhooks_settings
@@ -26,6 +26,7 @@ from contracts.content import ContentCatalogue
 from contracts.i18n.translator import Translator as TranslatorContract
 from contracts.languages import LanguagePolicy
 from contracts.operations import OperationResult
+from contracts.workplace import WorkplaceSystem
 from features.notify_key_leak import plugin
 from infrastructure.content.in_memory import InMemoryContentCatalogue
 from infrastructure.records.in_memory import InMemoryRecordStore
@@ -33,7 +34,7 @@ from integrations.notify.settings import get_notify_settings
 from integrations.slack.settings import get_slack_settings
 from server.services import SvcsServiceScopeOpener
 from tests.fixtures.service_registry import build_fake_service_registry
-from tests.unit.capabilities.webhooks.sender_kind_fixtures import kinds, sns
+from tests.unit.capabilities.webhooks.sender_kind_fixtures import TOPIC, kinds, sns
 from tests.unit.features.notify_key_leak.conftest import KEY, SECRET, SERVICE_ID, Translator, message
 
 pytestmark = pytest.mark.unit
@@ -42,10 +43,11 @@ START = datetime(2026, 11, 30, 12, 0, tzinfo=UTC)
 INSTANCE = WebhookInstance(
     instance_ref="ref-1",
     name="leaks",
-    owner=Owner("sre", "sre@example.com"),
+    owner=Owner("sre", TeamConversation(WorkplaceSystem.SLACK, "T1", "C-TEAM")),
     auth_tier=AuthTier.LEGACY,
     protocol="aws_sns",
     sender_kinds=("iam-user", "api-key-detected"),
+    topic_arns=(TOPIC,),
 )
 
 
@@ -186,6 +188,16 @@ async def test_a_leak_is_revoked_announced_with_the_mention_and_forgotten(world:
     item = await world.item()
     assert (item.state, item.envelope) == (ItemState.DONE, {})
     assert SECRET not in f"{posted}{logs}{item}"
+
+
+async def test_an_unlisted_sender_revokes_nothing_in_report_only(world: World, edges: Edges) -> None:
+    """With no topic_arns the account list decides; the test configuration lists none, so nothing is revoked or posted whole."""
+    unvouched = replace(INSTANCE, topic_arns=())
+
+    await world.processor.ingest(unvouched, ProtocolDelivery(delivery_id="m-1", kind=ItemKind.EVENT, document=sns(message())))
+
+    assert edges.revoked == []
+    assert SECRET not in json.dumps(edges.posts)
 
 
 async def test_another_kind_listed_first_cannot_post_the_leak(world: World, edges: Edges) -> None:
