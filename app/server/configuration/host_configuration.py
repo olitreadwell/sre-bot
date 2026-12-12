@@ -9,6 +9,7 @@ from pydantic import ValidationError
 
 from capabilities.ai_writing.settings import get_ai_writing_settings
 from capabilities.audit.settings import get_audit_settings
+from capabilities.cloud_accounts.settings import get_cloud_accounts_settings
 from contracts.configuration import (
     ConfigurationError,
     HostInfo,
@@ -35,9 +36,11 @@ from infrastructure.logging.setup import (
     configure_logging,
     install_uncaught_exception_hook,
 )
+from infrastructure.rate_limit.settings import check_store_allowed_in, get_rate_limit_store_settings
 from infrastructure.security.settings import SecuritySettings, get_security_settings
 from integrations.aws.settings import get_aws_settings
 from integrations.canada_holidays.settings import get_canada_holidays_settings
+from integrations.github.settings import get_github_settings
 from integrations.google_workspace.settings import GoogleWorkspaceSettings, get_google_workspace_settings
 from integrations.maxmind.settings import get_maxmind_settings
 from integrations.notify.settings import get_notify_settings
@@ -55,7 +58,7 @@ from server.configuration.summary import summarize
 from server.languages.settings import get_language_settings
 from server.plugins.manager import installed_plugin_names
 from server.plugins.settings import check_plugin_enablement, get_plugins_settings
-from server.security.settings import get_authorization_settings
+from server.security.settings import get_authorization_settings, get_rate_limit_settings
 from server.slack.settings import SlackTransportSettings, get_slack_transport_settings
 
 
@@ -228,10 +231,12 @@ def _validate_slices(identity: IdentitySettings) -> HostConfiguration:
     directory_settings = get_directory_settings()
     get_audit_settings()
     get_conditional_write_settings()
+    rate_limit_store = get_rate_limit_store_settings()
     get_content_settings()
     sre_ops = get_sre_ops_settings()
     get_language_settings()
     get_authorization_settings()
+    get_rate_limit_settings()
     # Vendor and feature slices validate with the host slices: an invalid entry fails boot here.
     slack_transport = get_slack_transport_settings()
     validate_slack_transport(slack_transport, get_slack_settings())
@@ -240,9 +245,11 @@ def _validate_slices(identity: IdentitySettings) -> HostConfiguration:
     validate_legacy_incident_google_tenant(slack_transport, get_google_workspace_settings())
     get_openai_settings()
     get_ai_writing_settings()
+    get_cloud_accounts_settings()
     get_notify_settings()
     get_trello_settings()
     get_opsgenie_settings()
+    get_github_settings()
     get_maxmind_settings()
     get_canada_holidays_settings()
     get_sentinel_settings()
@@ -260,6 +267,7 @@ def _validate_slices(identity: IdentitySettings) -> HostConfiguration:
     host = build_host_info(identity, server)
     refuse_dev_bypass_in_production(host, security)
     warn_on_weakened_security(host, security)
+    check_store_allowed_in(rate_limit_store, host.environment)
     install_host_info(host)
     install_slack_transport_info(SlackTransportInfo(command_prefix=slack_transport.command_prefix))
     return HostConfiguration(

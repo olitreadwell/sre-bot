@@ -157,6 +157,13 @@ timeout_seconds = 180.0
 # it fails boot naming ai_writing.model. Each caller passes its own output budget.
 model = ""
 
+[cloud_accounts]
+# Bounds of one read of the organisation's accounts by account group. Past either the read fails
+# whole, never cut short. With no organisations role ([aws.tenant] org_role_arn) the capability
+# reports unavailable.
+max_groups = 200
+max_accounts = 1000
+
 [directory]
 # Which directory answers a lookup is data (the IdP in a group reference, available when its tenant
 # entry is configured), never a setting; Google is the only adapter today. true fails startup when
@@ -181,6 +188,34 @@ table_name = "sre_bot_idempotency"
 record_ttl_seconds = 3600
 in_progress_ttl_seconds = 300
 
+[rate_limit]
+# How many requests one caller may make, each written amount/window (second, minute, hour or day),
+# checked at boot (decisions/security.md). Over a limit the answer is a 429 problem with Retry-After.
+# anonymous: per address, for public routes and for requests with no token or a refused one.
+# principal: per authenticated principal, across addresses. Both count on [rate_limit_store].
+# health and legacy_webhook (per webhook id and address) count in each replica's own memory.
+anonymous = "60/minute"
+principal = "600/minute"
+health = "50/minute"
+legacy_webhook = "300/minute"
+
+[rate_limit_store]
+# The store behind the rate limiter (contracts.security.RateLimiter), shared by every replica.
+# async+memory:// counts in one process; production names the ElastiCache serverless cache and
+# signs IAM tokens for its user. An acquisition waits at most timeout_seconds on the store, then
+# is allowed and marked degraded (fail open), with one ERROR rate_limit_store_unavailable per
+# instance per report interval. Every counter key starts with key_prefix, the only prefix the
+# store user's ACL admits.
+uri = "async+memory://"
+tls = false
+identity = "none"
+user_id = ""
+cache_name = ""
+timeout_seconds = 0.25
+probe_timeout_seconds = 5.0
+key_prefix = "sre-bot-rl"
+unavailable_report_interval_seconds = 60
+
 [notify]
 # The GC Notify per-attempt timeout and the retries of a connection that never opened (a sent
 # revocation is never repeated). The API host is the [notify.tenant] entry (api_url), named in the
@@ -194,6 +229,15 @@ connect_retries = 2
 # a GET; a sent request is never repeated). The account's regional API host is the [opsgenie.tenant]
 # entry (api_url), named in the deployment's environment file; with no entry Opsgenie is not
 # configured. The key is a secret from OPSGENIE__INTEGRATIONS_KEY.
+timeout_seconds = 30.0
+connect_retries = 2
+
+[github]
+# The GitHub REST API per-attempt timeout and the retries of a connection that never opened (a sent
+# request is never repeated). The GitHub App and the organisations it is installed on are the
+# [github.tenant] entry (app_id, organizations, api_url), named in the deployment's environment
+# file; each organisation's installation is looked up at first use. With no entry GitHub is not
+# configured. The app's private key is a secret from GITHUB__PRIVATE_KEY.
 timeout_seconds = 30.0
 connect_retries = 2
 
@@ -381,6 +425,7 @@ sheet_id = ""
 # Capabilities consumed by two or more product areas (decisions/plugins.md): no area switch turns
 # them off. A key switches only what the capability's plugin module registers, never its api.py.
 audit = true
+cloud_accounts = true
 
 [plugins.incident_response]
 "incident.comms" = true

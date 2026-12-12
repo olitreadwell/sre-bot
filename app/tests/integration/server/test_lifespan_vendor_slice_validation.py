@@ -20,6 +20,7 @@ import pytest
 from fastapi import FastAPI
 from structlog.testing import capture_logs
 
+from capabilities.cloud_accounts.settings import get_cloud_accounts_settings
 from contracts.configuration import ConfigurationError
 from features.cloud_operations.spending.settings import get_cloud_operations_spending_settings
 from features.incident.common.settings import get_incident_core_settings
@@ -29,6 +30,7 @@ from features.talent.settings import get_talent_settings
 from infrastructure.configuration.features.aws_ops import get_aws_feature_settings
 from infrastructure.configuration.features.sre_ops import get_sre_ops_settings
 from integrations.aws.settings import AWSSettings, get_aws_settings
+from integrations.github.settings import GitHubSettings, get_github_settings
 from integrations.google_workspace.settings import GoogleWorkspaceSettings, get_google_workspace_settings
 from integrations.maxmind.settings import MaxMindSettings, get_maxmind_settings
 from integrations.notify.settings import NotifySettings, get_notify_settings
@@ -49,13 +51,20 @@ _VENDOR_SECRETS = (
     "NOTIFY__SRE_USER_NAME",
     "NOTIFY__SRE_CLIENT_SECRET",
     "OPSGENIE__INTEGRATIONS_KEY",
+    "GITHUB__PRIVATE_KEY",
     "TRELLO__TENANT__APP_KEY",
     "TRELLO__TENANT__TOKEN",
     "TRELLO__ATIP_BOARD",
     "SENTINEL__CUSTOMER_ID",
     "SENTINEL__SHARED_KEY",
 )
-_VENDOR_GETTERS = (get_notify_settings, get_trello_settings, get_opsgenie_settings, get_maxmind_settings)
+_VENDOR_GETTERS = (
+    get_notify_settings,
+    get_trello_settings,
+    get_opsgenie_settings,
+    get_github_settings,
+    get_maxmind_settings,
+)
 _FEATURE_GETTERS = (
     get_sre_ops_settings,
     get_aws_feature_settings,
@@ -67,6 +76,13 @@ _FEATURE_GETTERS = (
 )
 
 
+def _copy_development_files(directory: Path) -> None:
+    """Copy the checked-in base and ci files, the only ones these boots read, into the directory."""
+    directory.mkdir()
+    for name in ("base.toml", "ci.toml"):
+        shutil.copyfile(CONFIG_DIR / name, directory / name)
+
+
 @pytest.fixture(autouse=True)
 def _vendor_slices_without_dotenv(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     """Build the vendor slices from the environment only, fresh for each test."""
@@ -75,7 +91,7 @@ def _vendor_slices_without_dotenv(monkeypatch: pytest.MonkeyPatch) -> Iterator[N
     monkeypatch.setitem(AWSSettings.model_config, "env_file", None)
     monkeypatch.setitem(OpenAISettings.model_config, "env_file", None)
     monkeypatch.setenv("OPENAI__API_KEY", "")
-    for slice_class in (NotifySettings, TrelloSettings, OpsGenieSettings, MaxMindSettings, SentinelSettings):
+    for slice_class in (NotifySettings, TrelloSettings, OpsGenieSettings, GitHubSettings, MaxMindSettings, SentinelSettings):
         monkeypatch.setitem(slice_class.model_config, "env_file", None)
     for name in _VENDOR_SECRETS:
         monkeypatch.setenv(name, "")
@@ -238,7 +254,7 @@ async def test_aws_tenant_unknown_key_fails_boot_naming_the_key(monkeypatch: pyt
 
 
 async def test_aws_unknown_key_in_the_table_fails_boot_naming_the_key(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    shutil.copytree(CONFIG_DIR, tmp_path / "config")
+    _copy_development_files(tmp_path / "config")
     with (tmp_path / "config" / "ci.toml").open("a", encoding="utf-8") as ci_file:
         ci_file.write("\n[aws]\nretry_max_attemps = 3\n")
     monkeypatch.setattr(
@@ -267,7 +283,7 @@ async def test_feature_unknown_key_in_the_table_fails_boot_naming_the_key(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, table: str
 ) -> None:
     """The feature slices the legacy modules read validate at boot with the vendor slices."""
-    shutil.copytree(CONFIG_DIR, tmp_path / "config")
+    _copy_development_files(tmp_path / "config")
     with (tmp_path / "config" / "ci.toml").open("a", encoding="utf-8") as ci_file:
         ci_file.write(f"\n[{table}]\nnot_a_feature_key = 1\n")
     monkeypatch.setattr(
@@ -348,7 +364,7 @@ async def test_a_federated_google_tenant_boots_without_a_network_call(monkeypatc
 
 
 def _with_ci_file_lines(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, lines: str) -> None:
-    shutil.copytree(CONFIG_DIR, tmp_path / "config")
+    _copy_development_files(tmp_path / "config")
     with (tmp_path / "config" / "ci.toml").open("a", encoding="utf-8") as ci_file:
         ci_file.write(lines)
     monkeypatch.setattr(
@@ -424,9 +440,29 @@ async def test_opsgenie_key_without_the_tenant_fails_boot_naming_the_key(monkeyp
     assert "genie-boot-0001" not in rendered
 
 
+async def test_github_key_without_the_tenant_fails_boot_naming_the_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("GITHUB__PRIVATE_KEY", "-----BEGIN PRIVATE KEY-----github-boot-0001")
+
+    rendered = await _boot_fails_naming("GITHUB__PRIVATE_KEY")
+
+    assert "github-boot-0001" not in rendered
+
+
 async def test_maxmind_unknown_key_in_the_table_fails_boot_naming_the_key(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     _with_ci_file_lines(monkeypatch, tmp_path, '\n[maxmind]\ndb_path = "./geodb/GeoLite2-City.mmdb"\n')
 
     await _boot_fails_naming("db_path")
+
+
+@pytest.mark.parametrize("key", ["max_groups", "max_accounts"])
+async def test_a_cloud_accounts_bound_below_one_fails_boot_naming_the_key(monkeypatch: pytest.MonkeyPatch, key: str) -> None:
+    """The capability's slice validates at boot even when no organisations role would ever read it."""
+    monkeypatch.setenv(f"CLOUD_ACCOUNTS__{key.upper()}", "0")
+    get_cloud_accounts_settings.cache_clear()
+
+    try:
+        await _boot_fails_naming(key)
+    finally:
+        get_cloud_accounts_settings.cache_clear()
